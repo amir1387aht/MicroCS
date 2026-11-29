@@ -5,6 +5,10 @@
 #if MCS_ENABLE_THREADS
 #include <string.h>
 #include <stdio.h>
+#if MCS_OS == MCS_OS_NUTTX
+#include <nuttx/config.h>
+#include <unistd.h>                   /* getpid: one registry per program run (flat build) */
+#endif
 #if MCS_ENABLE_FS
 #include "mcs_vfs.h"
 #endif
@@ -43,6 +47,7 @@ typedef struct worker {
     mcs_os_sem_t* done;             /* given once when the thread ends (re-given by joiners) */
     char path[TH_PATH_MAX];
     char boot_path[TH_PATH_MAX];
+    char jobs_path[TH_PATH_MAX];           /* project jobs.cfg run by an application task */
     char fn[TH_FN_MAX];
     const void* code; size_t code_len;
     uint32_t delay, period;
@@ -53,7 +58,7 @@ typedef struct worker {
     void* setup_ud;
     void (*poll)(mcs_vm_t*, void*);
     void* poll_ud;
-    uint32_t poll_at;
+    uint32_t poll_at, rest_at;
     bool polling;
     bool application;
     bool load_boot_jobs;
@@ -89,26 +94,49 @@ static struct {
 #if MCS_ENABLE_FS
     mcs_vfs_lock_t vfs_lock;
 #endif
+#if MCS_OS == MCS_OS_NUTTX && !defined(CONFIG_BUILD_KERNEL)
+    int owner_pid;                    /* the task (program run) this state belongs to */
+#endif
 } G;
 static char g_main_tag;               /* MCS_EXT_THREADS of VMs that are not thread VMs */
+const void* mcs_threads_main_tag(void) { return &g_main_tag; }
 
 #define SELF(vm) ((worker_t*)(mcs_get_ext((vm), MCS_EXT_THREADS) == &g_main_tag ? NULL : mcs_get_ext((vm), MCS_EXT_THREADS)))
 
 /* ------------------------------------------------------------ locks */
-void mcs_threads_console_lock(void) { if (G.console) mcs_os_mutex_lock(G.console); }
-void mcs_threads_console_unlock(void) { if (G.console) mcs_os_mutex_unlock(G.console); }
-void mcs_threads_heap_lock(void) { if (G.heap) mcs_os_mutex_lock(G.heap); }
-void mcs_threads_heap_unlock(void) { if (G.heap) mcs_os_mutex_unlock(G.heap); }
+/* NuttX flat build: locks left by an earlier program run are not ours (a thread killed at
+ * its end may hold them) until mcs_threads_init adopts the state for this run */
+#if MCS_OS == MCS_OS_NUTTX && !defined(CONFIG_BUILD_KERNEL)
+#define STATE_MINE() (G.owner_pid == (int)getpid())
+#else
+#define STATE_MINE() 1
+#endif
+void mcs_threads_console_lock(void) { if (G.console && STATE_MINE()) mcs_os_mutex_lock(G.console); }
+void mcs_threads_console_unlock(void) { if (G.console && STATE_MINE()) mcs_os_mutex_unlock(G.console); }
+void mcs_threads_heap_lock(void) { if (G.heap && STATE_MINE()) mcs_os_mutex_lock(G.heap); }
+void mcs_threads_heap_unlock(void) { if (G.heap && STATE_MINE()) mcs_os_mutex_unlock(G.heap); }
 /* Readers include allocator callbacks on workers. Volatile alone does not
  * synchronize publication, including repeated true stores for later workers. */
 bool mcs_threads_active(void) { return AT_LOAD(G.active); }
 void mcs_threads_frame_output(bool enabled) { AT_STORE(G.framed_output, enabled); }
+struct mcs_vfs* mcs_threads_vfs(void) { return G.inited && STATE_MINE() ? G.cfg.vfs : NULL; }
 #if MCS_ENABLE_FS
 static void fs_enter(void* ud) { mcs_os_mutex_lock((mcs_os_mutex_t*)ud); }
 static void fs_leave(void* ud) { mcs_os_mutex_unlock((mcs_os_mutex_t*)ud); }
 #endif
 
 int mcs_threads_init(const mcs_threads_cfg_t* cfg) {
+#if MCS_OS == MCS_OS_NUTTX && !defined(CONFIG_BUILD_KERNEL)
+    /* NuttX flat build: this state outlives the program run that made it. When that task
+     * ended its remaining threads were killed wherever they were - possibly holding the
+     * registry, console, filesystem or heap mutex - and their slots still count as
+     * running. Start from scratch in a new task. The old mutexes and the dead threads'
+     * memory cannot be reclaimed safely (a mutex held by a killed thread), so they leak. */
+    if (G.inited && G.owner_pid != (int)getpid()) {
+        memset(&G, 0, sizeof G);
+    }
+    G.owner_pid = (int)getpid();
+#endif
     if (!G.inited) {
         G.lock = mcs_os_mutex_new(); G.console = mcs_os_mutex_new();
         G.fs = mcs_os_mutex_new(); G.heap = mcs_os_mutex_new();
@@ -296,17 +324,31 @@ static void th_error(void* ud, const char* s, size_t n) {
 }
 static uint32_t th_ticks(void* ud) { return mcs_os_ticks(); }
 static void th_delay(void* ud, uint32_t ms) { mcs_os_sleep(ms); }
+/* service the application task (LVGL, HAL events, jobs) from a script safepoint */
+static void worker_poll(worker_t* w, mcs_vm_t* vm) {
+    if (!w->poll || w->polling) return;   /* a callback run by the poll reached a safepoint */
+    w->polling = true;
+    w->poll(vm, w->poll_ud);
+    w->polling = false;
+}
 static int th_hook(mcs_vm_t* vm, void* ud) {
     worker_t* w = (worker_t*)ud;
     if (AT_LOAD(w->stop)) return 1;
-    if (w->poll && !w->polling && (uint32_t)(mcs_os_ticks() - w->poll_at) >= 5) {
-        w->poll_at = mcs_os_ticks();
-        w->polling = true;
-        w->poll(vm, w->poll_ud);
-        w->polling = false;
-        /* A tight loop must not starve lower-priority RTOS tasks and idle. */
-        mcs_os_sleep(1);
+    uint32_t now = mcs_os_ticks();
+    if (w->poll && !w->polling && (uint32_t)(now - w->poll_at) >= 5) {
+        w->poll_at = now;
+        worker_poll(w, vm);
+        now = mcs_os_ticks();
+        mcs_os_yield();
     }
+#if MCS_THREAD_REST_MS > 0
+    /* A busy script must not starve lower-priority tasks. On NuttX (SCHED_FIFO, no time
+     * slicing by default) a `while (true)` thread one level below the shell starved the
+     * low-priority work queue, the network stack and every other app indefinitely; on
+     * FreeRTOS the idle task that feeds the task watchdog. Block for a tick now and then;
+     * after every poll it cost a whole tick (10 ms at 100 Hz) per 5 ms of script work. */
+    if ((uint32_t)(now - w->rest_at) >= MCS_THREAD_REST_MS) { w->rest_at = now; mcs_os_sleep(1); }
+#endif
     return AT_LOAD(w->stop);
 }
 
@@ -422,6 +464,17 @@ static void worker_main(void* arg) {
             mcs_vfs_free((mcs_vfs_t*)vfsp, text, len);
         }
     }
+    /* Studio project mode: the jobs of a jobs.cfg are the application. */
+    if (ok && w->jobs_path[0] && vfsp && !AT_LOAD(w->stop)) {
+        char* text = NULL; size_t len = 0;
+        int e = has_scheduler ? mcs_vfs_read_file((mcs_vfs_t*)vfsp, w->jobs_path, &text, &len) : MCS_VFS_EINVAL;
+        if (e) { set_error(w, has_scheduler ? mcs_vfs_strerror(e) : "no scheduler for the project"); ok = false; }
+        else {
+            int n = memchr(text, 0, len) ? -1 : mcs_sched_start_project(&scheduler, text);
+            mcs_vfs_free((mcs_vfs_t*)vfsp, text, len);
+            if (n < 0) { set_error(w, mcs_last_error(vm)[0] ? mcs_last_error(vm) : "invalid jobs.cfg"); ok = false; }
+        }
+    }
 #endif
 #endif
     if (w->fn[0]) {                       /* load the script once, then call the function */
@@ -470,7 +523,9 @@ static void worker_main(void* arg) {
     if (w->application && ok && !AT_LOAD(w->stop)) {
         AT_STORE(w->state, MCS_THREAD_IDLE);
         while (!AT_LOAD(w->stop)) {
-            if (w->poll) w->poll(vm, w->poll_ud);
+            /* the flag keeps a safepoint inside a callback from polling recursively
+             * (nested scheduler jobs / HAL events in the middle of an LVGL event) */
+            worker_poll(w, vm);
             if (mcs_has_exception(vm)) { set_error(w, mcs_last_error(vm)); ok = false; break; }
             mcs_os_sleep(5);
         }
@@ -495,10 +550,11 @@ out:
 }
 
 static int start_ex(const mcs_thread_spec_t* s, uint8_t* args, size_t args_len) {
-    if (!G.inited) return -5;
+    if (!G.inited || !STATE_MINE()) return -5;
     if ((!s->path || !*s->path) && !s->code) return -4;
     if (s->path && strlen(s->path) >= TH_PATH_MAX) return -4;
     if (s->boot_path && strlen(s->boot_path) >= TH_PATH_MAX) return -4;
+    if (s->jobs_path && strlen(s->jobs_path) >= TH_PATH_MAX) return -4;
     if (s->function && strlen(s->function) >= TH_FN_MAX) return -4;
     if (s->core >= mcs_os_cores() || s->core < MCS_OS_ANY_CORE) return -3;
     reap(false);
@@ -507,6 +563,7 @@ static int start_ex(const mcs_thread_spec_t* s, uint8_t* args, size_t args_len) 
     memset(w, 0, sizeof *w);
     if (s->path) strcpy(w->path, s->path); else strcpy(w->path, "<code>");
     if (s->boot_path) strcpy(w->boot_path, s->boot_path);
+    if (s->jobs_path) strcpy(w->jobs_path, s->jobs_path);
     if (s->function) strcpy(w->fn, s->function);
     w->code = s->code; w->code_len = s->code_len;
     w->delay = s->delay_ms; w->period = s->period_ms; w->maxf = s->max_failures;
@@ -551,7 +608,7 @@ static int start_ex(const mcs_thread_spec_t* s, uint8_t* args, size_t args_len) 
 int mcs_thread_start(const mcs_thread_spec_t* spec) { return start_ex(spec, NULL, 0); }
 
 void mcs_thread_stop(int id) {
-    if (!G.inited) return;
+    if (!G.inited || !STATE_MINE()) return;
     mcs_os_mutex_lock(G.lock);
     worker_t* w = find_locked(id);
     if (w) AT_STORE(w->stop, 1);
@@ -567,7 +624,7 @@ static mcs_os_sem_t* done_sem(int id, bool* ended) {
     return s;
 }
 bool mcs_thread_join(int id, uint32_t timeout_ms) {
-    if (!G.inited) return true;
+    if (!G.inited || !STATE_MINE()) return true;
     bool ended;
     mcs_os_sem_t* s = done_sem(id, &ended);
     if (ended || !s) return true;
@@ -577,7 +634,7 @@ bool mcs_thread_join(int id, uint32_t timeout_ms) {
 }
 
 bool mcs_thread_info(int id, mcs_thread_info_t* out) {
-    if (!G.inited) return false;
+    if (!G.inited || !STATE_MINE()) return false;
     mcs_os_mutex_lock(G.lock);
     worker_t* w = find_locked(id);
     if (w) {
@@ -590,7 +647,7 @@ bool mcs_thread_info(int id, mcs_thread_info_t* out) {
 }
 
 void mcs_thread_release(int id) {
-    if (!G.inited) return;
+    if (!G.inited || !STATE_MINE()) return;
     mcs_os_mutex_lock(G.lock);
     worker_t* w = find_locked(id);
     if (w && w->refs > 0) w->refs--;
@@ -598,7 +655,7 @@ void mcs_thread_release(int id) {
     reap(false);
 }
 int mcs_thread_count(void) {
-    if (!G.inited) return 0;
+    if (!G.inited || !STATE_MINE()) return 0;
     int n = 0;
     mcs_os_mutex_lock(G.lock);
     for (int i = 0; i < TH_SLOTS; i++) n += G.w[i] && !G.w[i]->ended;
@@ -606,7 +663,7 @@ int mcs_thread_count(void) {
     return n;
 }
 int mcs_thread_id_at(int index) {
-    if (!G.inited) return 0;
+    if (!G.inited || !STATE_MINE()) return 0;
     int id = 0, k = 0;
     mcs_os_mutex_lock(G.lock);
     for (int i = 0; i < TH_SLOTS && !id; i++) if (G.w[i] && k++ == index) id = G.w[i]->id;
@@ -626,7 +683,7 @@ const char* mcs_thread_strerror(int e) {
 }
 
 int mcs_threads_shutdown(uint32_t timeout_ms) {
-    if (!G.inited) return 0;
+    if (!G.inited || !STATE_MINE()) return 0;
     mcs_os_mutex_lock(G.lock);
     for (int i = 0; i < TH_SLOTS; i++) if (G.w[i]) AT_STORE(G.w[i]->stop, 1);
     mcs_os_mutex_unlock(G.lock);
@@ -863,7 +920,7 @@ static void ch_ctor(mcs_vm_t* vm, mcs_value_t self, int argc, mcs_value_t* argv)
     if (mcs_has_exception(vm)) return;
     if (cap < 1 || cap > 256) { mcs_raise(vm, "ArgumentOutOfRangeException", "capacity must be 1..256"); return; }
     if (!*name || strlen(name) >= sizeof ((channel_t*)0)->name) { mcs_raise(vm, "ArgumentException", "channel name must be 1..23 characters"); return; }
-    if (!G.inited) { mcs_raise(vm, "InvalidOperationException", "%s", mcs_thread_strerror(-5)); return; }
+    if (!G.inited || !STATE_MINE()) { mcs_raise(vm, "InvalidOperationException", "%s", mcs_thread_strerror(-5)); return; }
     mcs_os_mutex_lock(G.lock);
     channel_t* c = NULL;
     int free_slot = -1;

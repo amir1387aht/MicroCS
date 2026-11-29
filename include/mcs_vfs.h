@@ -25,7 +25,8 @@ extern "C" {
 enum {
     MCS_VFS_OK = 0, MCS_VFS_ENOENT = -1, MCS_VFS_EEXIST = -2, MCS_VFS_ENOTDIR = -3,
     MCS_VFS_EISDIR = -4, MCS_VFS_ENOSPC = -5, MCS_VFS_EACCES = -6, MCS_VFS_EIO = -7,
-    MCS_VFS_ENOTEMPTY = -8, MCS_VFS_EINVAL = -9, MCS_VFS_ENOMEM = -10, MCS_VFS_ENAMETOOLONG = -11
+    MCS_VFS_ENOTEMPTY = -8, MCS_VFS_EINVAL = -9, MCS_VFS_ENOMEM = -10, MCS_VFS_ENAMETOOLONG = -11,
+    MCS_VFS_EBUSY = -12   /* the file is open (ESP-IDF LittleFS refuses to delete / rename it then) */
 };
 /* open flags */
 #define MCS_VFS_READ   0x01

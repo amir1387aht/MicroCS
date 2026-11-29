@@ -77,6 +77,8 @@ config INTERPRETERS_MICROCS_GPIO
 	---help---
 		Expose pre-configured /dev/gpioN character devices to C# GPIO.
 		Pin modes must already be set by the board; interrupts are not supported.
+		The C# File API is rooted at the working directory of mcs (/ in NSH):
+		on such a build it also sees /dev - pass --fs <mount point>.
 		Other peripheral APIs remain unavailable unless a board provides them.
 
 config INTERPRETERS_MICROCS_THREADS
@@ -91,5 +93,23 @@ config INTERPRETERS_MICROCS_THREADS
 		its own VM and heap (MCS_THREAD_HEAP, taken from the NuttX heap) and a
 		stack of MCS_THREAD_STACK bytes. Off: MicroCS stays the single-threaded
 		runtime. See docs/THREADS.md.
+
+config INTERPRETERS_MICROCS_THREAD_STACKSIZE
+	int "Stack of a C# thread (bytes, 0 = MicroCS default)"
+	default 0
+	depends on INTERPRETERS_MICROCS_THREADS
+	---help---
+		MCS_THREAD_STACK. A thread compiles its script on this stack, so it
+		needs about as much as the mcs task for the same script. 0 keeps the
+		library default (12288 on NuttX).
+
+config INTERPRETERS_MICROCS_THREAD_HEAP
+	int "C# heap of a thread (bytes, 0 = MicroCS default)"
+	default 0
+	depends on INTERPRETERS_MICROCS_THREADS
+	---help---
+		MCS_THREAD_HEAP, taken from the NuttX heap for every running thread.
+		0 keeps the library default (32 KB; 64 KB on 64-bit builds such as
+		the simulator).
 
 endif # INTERPRETERS_MICROCS

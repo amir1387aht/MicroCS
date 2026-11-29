@@ -1,0 +1,27 @@
+/* MCUboot for MicroCS on the nRF54LM20 DK (bootloader image; tools/build_nrf54_firmware.sh
+ * passes it as mcuboot_EXTRA_DTC_OVERLAY_FILE). The same RRAM layout as the application in
+ * ../nrf54lm20dk-mcuboot.overlay: boot_partition stays the board's 62 KB at 0x0, slot 0 is
+ * 960 KB at 0x10000 (the Web Flasher checks this size), no slot 1, and the file system /
+ * settings partitions MCUboot never touches. */
+&slot0_partition {
+	reg = <0x10000 DT_SIZE_K(960)>;
+};
+
+/delete-node/ &slot1_partition;
+/delete-node/ &storage_partition;
+
+&cpuapp_rram {
+	partitions {
+		storage_partition: partition@100000 {
+			compatible = "zephyr,mapped-partition";
+			label = "storage";
+			reg = <0x100000 DT_SIZE_K(996)>;
+		};
+
+		settings_partition: partition@1f9000 {
+			compatible = "zephyr,mapped-partition";
+			label = "settings";
+			reg = <0x1f9000 DT_SIZE_K(16)>;
+		};
+	};
+};

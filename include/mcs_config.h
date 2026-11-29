@@ -135,6 +135,13 @@
 #ifndef MCS_NUTTX_STACK_RESERVE
 #define MCS_NUTTX_STACK_RESERVE 16384
 #endif
+/* Deepest nesting of statements / expressions the compiler accepts (the parser and the
+ * code generator recurse once per level). Deeper source is a compile error instead of a
+ * native stack overflow - on an MCU without a stack guard that silently corrupts memory.
+ * NuttX also checks the real stack bounds at every level (MCS_NUTTX_STACK_RESERVE). */
+#ifndef MCS_COMPILE_MAX_DEPTH
+#define MCS_COMPILE_MAX_DEPTH 512
+#endif
 
 /* Pack mcs_value_t to 4-byte alignment. Only matters when the payload is
  * 8 bytes (MCS_FLOAT_DOUBLE=1 or MCS_INT64=1) on a 32-bit CPU: values shrink
@@ -448,7 +455,9 @@
  *   MCS_LVGL_AUTO_HANDLER  1: Thread.Sleep and the runtime loop run lv_timer_handler()
  *   MCS_LVGL_LOCK()/UNLOCK() wrap every LVGL call (an RTOS GUI mutex); default: nothing
  *   MCS_LVGL_CLEANUP_ON_CLOSE 1: closing the VM deletes the objects, timers and animations
- *                          the scripts created and reloads the screen that was active */
+ *                          the scripts created and reloads the screen that was active
+ *   MCS_LVGL_ASYNC         1: the runtime runs the GUI application on its own task (below,
+ *                          after the thread options; default with threads + AUTO_HANDLER)
 #ifndef MCS_ENABLE_LVGL
 #define MCS_ENABLE_LVGL 0
 #endif
@@ -464,6 +473,9 @@
 #ifndef MCS_LVGL_LOCK
 #define MCS_LVGL_LOCK() ((void)0)
 #define MCS_LVGL_UNLOCK() ((void)0)
+#define MCS_LVGL_HAS_LOCK 0        /* no GUI mutex: one task may use LVGL */
+#elif !defined(MCS_LVGL_HAS_LOCK)
+#define MCS_LVGL_HAS_LOCK 1        /* a firmware GUI task shares LVGL under the mutex */
 #endif
 
 /* Optional "u8g2" driver: C# U8g2 / U8x8 classes for monochrome OLED / LCD displays
@@ -705,11 +717,28 @@
 #endif
 #endif
 #ifndef MCS_THREAD_STACK
-#if defined(ESP_PLATFORM) || defined(__XTENSA__)
-#define MCS_THREAD_STACK 12288     /* default OS stack of a thread in bytes (the compiler recurses) */
+#if defined(ESP_PLATFORM) || defined(__XTENSA__) || MCS_OS == MCS_OS_NUTTX
+/* the compiler recurses (Thread.Start compiles the script on the thread); NuttX: the
+ * `mcs` task itself gets 16 KB (INTERPRETERS_MICROCS_STACKSIZE) for the same reason */
+#define MCS_THREAD_STACK 12288     /* default OS stack of a thread in bytes */
 #else
 #define MCS_THREAD_STACK 8192
 #endif
+#endif
+/* The background application task (cfg.async_lvgl): its VM owns LVGL, so LVGL renders on
+ * this stack and the whole GUI lives in this heap. A heap that cannot be allocated falls
+ * back to MCS_THREAD_HEAP. */
+#ifndef MCS_APP_THREAD_HEAP
+#define MCS_APP_THREAD_HEAP (MCS_THREAD_HEAP * 2)
+#endif
+#ifndef MCS_APP_THREAD_STACK
+#define MCS_APP_THREAD_STACK (MCS_THREAD_STACK + 4096)
+#endif
+/* Default of mcs_runtime_cfg_t.async_lvgl: run the LVGL application (boot/main, callbacks,
+ * jobs) on its own task so the shell, Studio file operations and uploads never wait for
+ * the GUI. Needs threads; the task runs lv_timer_handler(), as MCS_LVGL_AUTO_HANDLER does. */
+#ifndef MCS_LVGL_ASYNC
+#define MCS_LVGL_ASYNC (MCS_ENABLE_THREADS && MCS_ENABLE_LVGL && MCS_LVGL_AUTO_HANDLER)
 #endif
 #ifndef MCS_THREAD_SLOTS
 #define MCS_THREAD_SLOTS 256       /* value-stack slots of a thread's VM */
@@ -732,6 +761,15 @@
 #endif
 #ifndef MCS_SCHED_THREADS
 #define MCS_SCHED_THREADS MCS_ENABLE_THREADS /* jobs.cfg / shell file jobs run on OS threads (`main` opts out) */
+#endif
+/* A busy C# thread blocks for one OS tick every this many ms, so lower-priority tasks run
+ * (RTOS work queues, network stack, idle / watchdog). 0 = never (POSIX hosts time-slice). */
+#ifndef MCS_THREAD_REST_MS
+#if MCS_OS == MCS_OS_POSIX || MCS_OS == MCS_OS_NONE
+#define MCS_THREAD_REST_MS 0
+#else
+#define MCS_THREAD_REST_MS 50
+#endif
 #endif
 #ifndef MCS_CHANNELS_MAX
 #define MCS_CHANNELS_MAX 8         /* named Channels shared between threads */

@@ -71,6 +71,11 @@ bool mcs_threads_active(void);
 /* Frame complete worker output as EOT LOG <hex> for a multiplexing shell
  * client. Off by default for existing serial clients. */
 void mcs_threads_frame_output(bool enabled);
+/* The shared, locked filesystem of mcs_threads_cfg_t (NULL before init or without one).
+ * Long-lived services such as the LVGL file driver use it instead of a worker's copy. */
+struct mcs_vfs* mcs_threads_vfs(void);
+/* MCS_EXT_THREADS value of VMs that are not thread VMs (the runtime's own VM) */
+const void* mcs_threads_main_tag(void);
 
 /* ------------------------------------------------------------ threads from C */
 typedef enum {
@@ -101,8 +106,9 @@ typedef struct {
     bool application; /* owns HAL events and its scheduler */
     const char* boot_path; /* optional boot script executed before path */
     bool load_boot_jobs;
+    const char* jobs_path; /* optional jobs.cfg started as a project (application only) */
 } mcs_thread_spec_t;
-#define MCS_THREAD_SPEC_DEFAULTS { NULL, NULL, 0, NULL, 0, 0, 1, MCS_OS_ANY_CORE, MCS_THREAD_PRIORITY, 0, 0, NULL, NULL, NULL, NULL, false, NULL, false }
+#define MCS_THREAD_SPEC_DEFAULTS { NULL, NULL, 0, NULL, 0, 0, 1, MCS_OS_ANY_CORE, MCS_THREAD_PRIORITY, 0, 0, NULL, NULL, NULL, NULL, false, NULL, false, NULL }
 
 typedef struct {
     int id;

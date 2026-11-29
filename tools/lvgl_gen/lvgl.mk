@@ -67,3 +67,16 @@ lvgl-async-runtime-test: mcs-lvgl
 	  $(SRC) $(MOD_SRC) ports/unix/mcs_lvgl_host.c tests/lvgl/test_async_runtime.c $(LVGL_OUT)/liblvgl.a -lm -pthread -Wl,--gc-sections -o build/test_async_runtime
 	build/test_async_runtime
 .PHONY: lvgl-async-runtime-test
+
+# LVGL callbacks arriving on a task that does not own the VM are refused (POSIX threads).
+lvgl-thread-guard-test: mcs-lvgl
+	$(CC) -std=gnu99 -O1 -g -Wall -Wextra -Werror -Wno-error=cpp -Iinclude -DMCS_OS=MCS_OS_POSIX -pthread -DMCS_ENABLE_LVGL=1 '-DMCS_LVGL_API_INC="$(LVGL_INC)"' -DLV_CONF_INCLUDE_SIMPLE -Itests/lvgl/$(LVGL_API) -I$(LVGL_DIR) \
+	  $(SRC) $(MOD_SRC) ports/unix/mcs_lvgl_host.c tests/lvgl/test_thread_guard.c $(LVGL_OUT)/liblvgl.a -lm -pthread -Wl,--gc-sections -o build/test_lvgl_thread_guard
+	build/test_lvgl_thread_guard
+.PHONY: lvgl-thread-guard-test
+
+# The wrapper generator on a synthetic API (no LVGL needed): every LVGL call is locked,
+# image sources LVGL keeps by pointer are copied.
+lvgl-gen-test:
+	python3 tests/lvgl/test_gen_wrappers.py
+.PHONY: lvgl-gen-test

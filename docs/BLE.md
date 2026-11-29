@@ -38,7 +38,7 @@ conn.Characteristic("180D", "2A37").Subscribe(data => Console.WriteLine("bpm " +
 |---|---|---|---|---|---|
 | ESP-IDF | NimBLE | ESP32, ESP32-S3, -C2, -C3, -C5, -C6, -C61, -H2 | all | yes (bonds in NVS) | `sdkconfig.ble` |
 | Raspberry Pi Pico W / Pico 2 W | BTstack | CYW43439 | all | yes (bonds in flash) | `-DMICROCS_BLE=ON` |
-| Zephyr | Zephyr Bluetooth host | nRF52 / nRF53 / nRF54, any `CONFIG_BT` board | all | yes (bonds with `CONFIG_BT_SETTINGS`) | `overlay-ble.conf` |
+| Zephyr | Zephyr Bluetooth host | nRF52 / nRF53 / nRF54L (nRF54LM20 DK release firmware), any `CONFIG_BT` board | all | yes (bonds with `CONFIG_BT_SETTINGS`; on in the nRF54LM20 DK release) | `overlay-ble.conf` (+ `overlay-ble-passkey.conf` on Zephyr 4.3+) |
 | Arduino | ArduinoBLE | Nano 33 BLE / IoT, Nano RP2040 Connect, UNO R4 WiFi, Portenta, Nano ESP32 … | advertiser, observer, peripheral | no | `make_arduino.py --ble` |
 | Host CLI | simulated radio | — | all (with simulated peers) | yes | `make mcs-ble`, `--sim` |
 
@@ -155,13 +155,34 @@ CYW43 is shared).
 ### Zephyr (nRF52840 DK and other `CONFIG_BT` boards)
 
 ```sh
-west build -b nrf52840dk/nrf52840 ports/zephyr/example -- -DEXTRA_CONF_FILE=overlay-ble.conf
+west build -b nrf52840dk/nrf52840 ports/zephyr/example -- \
+    "-DEXTRA_CONF_FILE=overlay-ble.conf;overlay-ble-fixed-passkey.conf"
 ```
 
 `ports/zephyr/example/overlay-ble.conf` turns on the host (peripheral + central, GATT client,
 dynamic GATT database, SMP) and `CONFIG_MICROCS_BLE`. The west manifest fetches `mbedtls`, which
-`CONFIG_BT_SMP` / LE Secure Connections need. Bonds across resets: add `CONFIG_BT_SETTINGS=y`,
-`CONFIG_SETTINGS=y` and a settings backend (`CONFIG_NVS` or `CONFIG_ZMS` on a storage partition).
+`CONFIG_BT_SMP` / LE Secure Connections need (Zephyr 4.4+ also `tf-psa-crypto`:
+`ports/zephyr/west-nrf54.yml`). Bonds across resets: add `CONFIG_BT_SETTINGS=y`,
+`CONFIG_SETTINGS=y` and a settings backend (`CONFIG_NVS` or `CONFIG_ZMS`) on its own partition,
+`chosen { zephyr,settings-partition = ... }` - without that choice ZMS / NVS use
+`storage_partition`, which holds the MicroCS file system.
+
+**nRF54LM20 DK, XIAO nRF54LM20A** (Zephyr 4.5.0, Zephyr's open-source controller on the nRF54LM20 radio):
+
+```sh
+west build -b nrf54lm20dk/nrf54lm20a/cpuapp microcs/ports/zephyr/example -- \
+    -DEXTRA_CONF_FILE="overlay-ble.conf;overlay-ble-passkey.conf"
+```
+
+`Ble.Passkey` needs a passkey fragment: `overlay-ble-passkey.conf` (`CONFIG_BT_APP_PASSKEY`,
+Zephyr 4.3+) or, on 4.1 / 4.2, `overlay-ble-fixed-passkey.conf` (`CONFIG_BT_FIXED_PASSKEY`, removed
+in 4.5); without either, setting a passkey throws `NotSupportedException`. With app_passkey `Ble.Passkey` behaves the same, and
+the key is only offered while one is set, so the pairing method still follows `Ble.IoCapability`.
+The board files give BLE bonds a 16 KB `settings_partition` (ZMS). The release firmware
+(GitHub releases, the [Web Flasher](https://amir1387aht.github.io/MicroCS/flash/)) has BLE with
+persistent bonds, central and peripheral roles, 4 connections and a 247-byte MTU built in.
+The backend builds on Zephyr 4.1 - 4.5: it follows the 4.2 HCI command and GATT CCC changes
+and the 4.4 connection interval field.
 
 ### Arduino (ArduinoBLE)
 

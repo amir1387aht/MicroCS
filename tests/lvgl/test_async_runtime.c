@@ -30,6 +30,16 @@ static void send(mcs_runtime_t* rt, const char* command) {
 static int output_has(const char* s) {
     mcs_threads_console_lock(); int ok = strstr(output, s) != NULL; mcs_threads_console_unlock(); return ok;
 }
+static void clear_output(void) {
+    mcs_threads_console_lock(); output_len = 0; output[0] = 0; mcs_threads_console_unlock();
+}
+static int wait_for(mcs_runtime_t* rt, const char* s, uint32_t ms) {
+    uint32_t until = mcs_os_ticks() + ms;
+    while (!output_has(s) && (int32_t)(until - mcs_os_ticks()) > 0) {
+        lv_tick_inc(2); mcs_os_sleep(2); mcs_runtime_step(rt, 0);
+    }
+    return output_has(s);
+}
 int main(void) {
     if (mcs_lvgl_host_init(NULL, 160, 100)) return 1;
     mcs_runtime_t rt;
@@ -55,6 +65,65 @@ int main(void) {
     if (!output_has("SHELL_OK")) { fputs("shell code blocked\n", stderr); return 1; }
     send(&rt, "runstat");
     if (!output_has(" running")) { fputs("GUI stopped unexpectedly\n", stderr); return 1; }
+
+    /* Run while an application is up replaces it (Studio's Run / F5), no Stop needed */
+    const char* gui2 = "lv_timer_create(t => Console.WriteLine(\"GUI2_TIMER\"), 10, null); while (true) {}";
+    if (mcs_vfs_write_file(rt.shell.vfs, "/gui2.cs", gui2, strlen(gui2), false)) return 1;
+    int first = rt.shell.async_worker;
+    clear_output();
+    send(&rt, "runbg /gui2.cs");
+    if (output_has("ERR") || rt.shell.async_worker == first) { fputs("Run did not replace the running application\n", stderr); return 1; }
+    if (!wait_for(&rt, "GUI2_TIMER", 5000)) { fputs("replacement GUI timer stalled\n", stderr); return 1; }
+    mcs_thread_info_t old_info;
+    if (mcs_thread_info(first, &old_info) && old_info.state != MCS_THREAD_STOPPED) { fputs("the replaced application still runs\n", stderr); return 1; }
+
+    /* Stop is synchronous: once OK arrives the application has ended */
+    clear_output();
+    send(&rt, "runstop");
+    if (!output_has("\004OK")) { fputs("runstop did not answer OK\n", stderr); return 1; }
+    send(&rt, "runstat");
+    if (!output_has(" stopped")) { fputs("runstop returned before the application ended\n", stderr); return 1; }
+
+    /* An exception in an LVGL callback during Thread.Sleep ends the sleep at once; later
+     * callbacks keep running (they used to be silenced until the sleep was over). */
+    const char* sleeper =
+        "int n = 0;\n"
+        "lv_timer_create(t => { n++; if (n == 3) throw new Exception(\"tick3\"); }, 10, null);\n"
+        "try { Thread.Sleep(5000); Console.WriteLine(\"SLEEP_FULL\"); }\n"
+        "catch (Exception e) { Console.WriteLine(\"SLEEP_CAUGHT \" + e.Message); }\n"
+        "lv_timer_create(t => Console.WriteLine(\"AFTER_TIMER\"), 10, null);\n"
+        "while (true) {}\n";
+    if (mcs_vfs_write_file(rt.shell.vfs, "/sleeper.cs", sleeper, strlen(sleeper), false)) return 1;
+    clear_output();
+    uint32_t t0 = mcs_os_ticks();
+    send(&rt, "runbg /sleeper.cs");
+    if (!wait_for(&rt, "AFTER_TIMER", 4000) || !output_has("SLEEP_CAUGHT tick3") || output_has("SLEEP_FULL") ||
+        (uint32_t)(mcs_os_ticks() - t0) > 3000u) { fputs("a callback exception did not end Thread.Sleep\n", stderr); return 1; }
+
+    /* An image the GUI shows can be deleted while it runs: the file is released by the
+     * application task (LVGL's image cache), quickly, without stopping the GUI. */
+#if LVGL_VERSION_MAJOR >= 9
+    static const uint8_t pic[] = { 0x19, 0x10, 0, 0, 2, 0, 2, 0, 8, 0, 0, 0,      /* ARGB8888 2x2 */
+                                   0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255 };
+#else
+    static const uint8_t pic[] = { 0x04, 0x08, 0x40, 0x00,   /* cf 4 (true colour) | w 2 << 10 | h 2 << 21 */
+                                   0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255 };
+#endif
+    const char* shower = "var im = lv_image_create(lv_screen_active()); lv_image_set_src(im, \"/pic.bin\");\n"
+                         "lv_timer_create(t => Console.WriteLine(\"PIC_SHOWN\"), 50, null); while (true) {}";
+    if (mcs_vfs_write_file(rt.shell.vfs, "/pic.bin", pic, sizeof pic, false) ||
+        mcs_vfs_write_file(rt.shell.vfs, "/shower.cs", shower, strlen(shower), false)) return 1;
+    clear_output();
+    send(&rt, "runbg /shower.cs");
+    if (!wait_for(&rt, "PIC_SHOWN", 5000)) { fputs("image app did not start\n", stderr); return 1; }
+    clear_output();
+    t0 = mcs_os_ticks();
+    send(&rt, "rm /pic.bin");
+    uint32_t rm_ms = mcs_os_ticks() - t0;
+    if (!mcs_vfs_stat(rt.shell.vfs, "/pic.bin", &st) || !output_has("\004OK")) { fputs("deleting a shown image failed\n", stderr); return 1; }
+    if (rm_ms > 400u) { fprintf(stderr, "the GUI task did not release its files (rm took %u ms)\n", (unsigned)rm_ms); return 1; }
+    send(&rt, "runstat");
+    if (!output_has(" running")) { fputs("deleting the image stopped the GUI\n", stderr); return 1; }
     send(&rt, "runstop");
     if (!mcs_thread_join(rt.shell.async_worker, 3000)) { fputs("GUI did not stop\n", stderr); return 1; }
     mcs_runtime_stop(&rt);
@@ -95,6 +164,6 @@ int main(void) {
     snprintf(path, sizeof path, "%s/main.cs", root); unlink(path);
     snprintf(path, sizeof path, "%s/jobs.cfg", root); unlink(path);
     snprintf(path, sizeof path, "%s/job.cs", root); unlink(path); rmdir(root);
-    puts("PASS runtime GUI task, timer, delete, shell execution and boot");
+    puts("PASS runtime GUI task, timer, delete, shell execution, replace, synchronous stop, sleep exception, image release and boot");
     return 0;
 }

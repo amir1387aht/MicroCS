@@ -26,6 +26,7 @@ typedef struct {
     tuple_member_t tmems[32];
     int ntmems;
     char tokbuf[48];            /* tokname() text (per parser: VMs may compile on several threads) */
+    int depth;                  /* statement / expression nesting (MCS_COMPILE_MAX_DEPTH) */
 } parser_t;
 
 uint32_t mcs_decode_escape(const char** pp, const char* end);
@@ -732,7 +733,11 @@ static node_t* parse_primary(parser_t* P) {
 }
 
 static node_t* parse_postfix(parser_t* P, node_t* e) {
-    for (;;) {
+    /* a.b.c...: a loop here, but each step makes the tree one level deeper and the code
+     * generator recurses on it - count the steps against the nesting bound */
+    int steps = 0;
+    for (;; ) {
+        if (++steps + P->depth > 2 * MCS_COMPILE_MAX_DEPTH) perr(P, CUR, "code is nested too deeply");
         token_t* t = CUR;
         if (t->type == TK_DOT && PEEK(1)->type == TK_DOT) break;   /* range operator a..b */
         if (t->type == TK_DOT || t->type == TK_QDOT) {
@@ -871,7 +876,20 @@ static node_t* is_as_switch(parser_t* P, node_t* left, token_t* t, bool negate) 
     return sw;
 }
 
+/* Every expression and every statement level passes through these two: bound the parser's
+ * recursion before the native stack is (on NuttX: by the real stack bounds as well). */
+static void nest_enter(parser_t* P) {
+    if (++P->depth > MCS_COMPILE_MAX_DEPTH || mcs_native_stack_low())
+        perr(P, CUR, "code is nested too deeply");
+}
+static node_t* parse_unary_inner(parser_t* P);
 static node_t* parse_unary(parser_t* P) {
+    nest_enter(P);
+    node_t* r = parse_unary_inner(P);
+    P->depth--;
+    return r;
+}
+static node_t* parse_unary_inner(parser_t* P) {
     token_t* t = CUR;
     switch (t->type) {
     case TK_MINUS: case TK_PLUS: case TK_BANG: case TK_TILDE: {
@@ -971,7 +989,10 @@ static node_t* parse_is(parser_t* P, node_t* left, token_t* t) {
 
 static node_t* parse_binary(parser_t* P, int minprec) {
     node_t* left = parse_unary(P);
+    /* a + b + c ...: one loop, but a left-deep tree as deep as the chain is long */
+    int chain = 0;
     for (;;) {
+        if (++chain + P->depth > 2 * MCS_COMPILE_MAX_DEPTH) perr(P, CUR, "code is nested too deeply");
         int op;
         int prec = binprec(P, &op);
         if (prec == 0 || prec < minprec) break;
@@ -1331,7 +1352,14 @@ static node_t* parse_embedded(parser_t* P) {
     return n;
 }
 
+static node_t* parse_stmt_inner(parser_t* P);
 static node_t* parse_stmt(parser_t* P) {
+    nest_enter(P);
+    node_t* r = parse_stmt_inner(P);
+    P->depth--;
+    return r;
+}
+static node_t* parse_stmt_inner(parser_t* P) {
     token_t* t = CUR;
     node_t* n;
     switch (t->type) {

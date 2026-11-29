@@ -16,7 +16,7 @@
 #                          runs once at configure time, ~20 s)
 #   MICROCS_LVGL_BUILD     host build only (`mcs --lvgl`): compile LVGL itself with the lv_conf.h of
 #                          tests/lvgl/v8|v9 and add the in-memory display (ports/unix/mcs_lvgl_host.c)
-#   MICROCS_LVGL_FS_LETTER / MICROCS_LVGL_AUTO_HANDLER / MICROCS_LVGL_CLEANUP_ON_CLOSE   see mcs_config.h
+#   MICROCS_LVGL_FS_LETTER / MICROCS_LVGL_AUTO_HANDLER / MICROCS_LVGL_CLEANUP_ON_CLOSE / MICROCS_LVGL_ASYNC   see mcs_config.h
 #
 # The binding is compiled with the project's own lv_conf.h: widgets that are disabled there are simply
 # missing for scripts. Add your LVGL target before MicroCS (or pass MICROCS_LVGL_DIR) so the headers are found.
@@ -154,6 +154,13 @@ function(_microcs_lvgl_option_defs out)
             list(APPEND _d MCS_LVGL_CLEANUP_ON_CLOSE=1)
         else()
             list(APPEND _d MCS_LVGL_CLEANUP_ON_CLOSE=0)
+        endif()
+    endif()
+    if(DEFINED MICROCS_LVGL_ASYNC)
+        if(MICROCS_LVGL_ASYNC)
+            list(APPEND _d MCS_LVGL_ASYNC=1)
+        else()
+            list(APPEND _d MCS_LVGL_ASYNC=0)
         endif()
     endif()
     set(${out} ${_d} PARENT_SCOPE)

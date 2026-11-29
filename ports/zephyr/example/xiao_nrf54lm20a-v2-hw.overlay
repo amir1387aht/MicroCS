@@ -1,0 +1,56 @@
+/* Seeed Studio XIAO nRF54LM20A V2 (V2.0: the nRF54LM20A on the XIAO nRF54LM20B circuit board -
+ * no SAMD11 USB debugger, the USB-C port is the nRF54LM20A's own USB). Applied on top of Zephyr's
+ * xiao_nrf54lm20a/nrf54lm20a/cpuapp board (the V1 board, same pins) by both images of the
+ * release firmware - MicroCS and MCUboot (tools/build_nrf54_firmware.sh --target
+ * xiao_nrf54lm20a_v2). The differences, from Zephyr's xiao_nrf54lm20b board files (4.5):
+ *
+ *   - console and MCUboot serial recovery on native USB (CDC ACM, USBHS + VREGUSB)
+ *   - no nPM1300 BUCK2 rail for a USB debugger: left at the PMIC's own setting
+ *   - 16 pF load capacitance for the 32.768 kHz crystal
+ *   - one retained byte (GPREGRET1) for the boot mode: Hal.Bootloader() / the Web Flasher ask
+ *     MCUboot for serial recovery through it
+ */
+
+/ {
+	chosen {
+		zephyr,console = &cdc_acm_uart0;
+		zephyr,shell-uart = &cdc_acm_uart0;
+		zephyr,boot-mode = &boot_mode0;
+		/* MCUboot: recovery on the CDC ACM port, not on UART20 */
+		/delete-property/ zephyr,uart-mcumgr;
+	};
+};
+
+&vregusb {
+	status = "okay";
+};
+
+&usbhs_wrapper {
+	status = "okay";
+};
+
+&zephyr_udc0 {
+	status = "okay";
+
+	cdc_acm_uart0: cdc_acm_uart0 {
+		compatible = "zephyr,cdc-acm-uart";
+	};
+};
+
+&lfxo {
+	load-capacitance-femtofarad = <16000>;
+};
+
+&gpregret1 {
+	status = "okay";
+
+	boot_mode0: boot_mode@0 {
+		compatible = "zephyr,retention";
+		status = "okay";
+		reg = <0x0 0x1>;
+	};
+};
+
+/* V1 keeps BUCK2 at 3.3 V for its SAMD11 debugger; V2 has none (and Zephyr's V2 board files do
+ * not touch BUCK2) */
+/delete-node/ &vsys_3v3;

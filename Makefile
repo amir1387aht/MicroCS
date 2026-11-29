@@ -46,6 +46,7 @@ mcs: $(OBJ) ports/unix/main.c
 
 test: dtoa-test rom-globals-test json-test encoder-test memory-test smallheap-test project-test fs-memory-test file-streams-test can-test power-test firmware-heap-test capabilities-test mcs build/test_modules build/test_flash test-config config-check tinyfs-test threads-test ble-test
 	sh tests/run_tests.sh ./mcs
+	sh tests/test_deep_nesting.sh ./mcs
 	./build/test_modules
 	./build/test_flash
 	@if command -v python3 >/dev/null 2>&1; then python3 tests/test_shell.py ./mcs && python3 tests/test_readline_echo.py ./mcs; else echo "SKIP shell tests (no python3)"; fi
@@ -269,6 +270,9 @@ docs-check:
 	python3 tests/test_wiki_sync.py
 	python3 tools/wiki_sync.py --check
 	python3 tools/studio/gen_templates.py --check
+	python3 tests/zephyr/test_nrf54_board.py
+	python3 tests/zephyr/test_microphone.py
+	python3 tests/zephyr/test_nrf54_release.py
 # MicroCS Studio's template gallery: tools/studio/templates/<nn-category>/ -> tools/studio/templates.js
 studio-templates:
 	python3 tools/studio/gen_templates.py

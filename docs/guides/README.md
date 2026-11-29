@@ -10,6 +10,7 @@ Each guide starts from nothing and ends with your C# running on the board. Pick 
 | a Raspberry Pi Pico / Pico 2 / RP2040 board | [Raspberry Pi Pico](PICO.md) — drag-and-drop UF2, or build with the pico-sdk | 5–20 min |
 | an STM32 Nucleo, Black Pill or your own STM32 board | [STM32](STM32.md) — ready firmware, or MicroCS inside a CubeMX project | 5–45 min |
 | an Arduino-compatible board (ESP32, RP2040, nRF52840, SAMD51, Teensy…) | [Arduino IDE / PlatformIO](ARDUINO.md) | 15 min |
+| an nRF54LM20 DK or Seeed XIAO nRF54LM20A | [Zephyr](ZEPHYR.md) — DK: release `.hex` once, then the Web Flasher; XIAO: `west build`; both with BLE and the PDM microphone | 5–30 min |
 | an nRF52/53, NXP, STM32… board with Zephyr | [Zephyr](ZEPHYR.md) | 30 min |
 
 After the first program:

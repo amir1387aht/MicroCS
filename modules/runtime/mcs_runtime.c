@@ -263,6 +263,10 @@ static void rt_gui_setup(mcs_vm_t* vm, void* ud) {
 }
 static void rt_gui_poll(mcs_vm_t* vm, void* ud) {
     (void)ud;
+    /* A safepoint inside an LVGL callback (an event handler's loop): LVGL is mid-event
+     * or mid-redraw. Neither the handler nor HAL events / jobs that create widgets may
+     * run there; they get their turn when the callback returns. */
+    if (mcs_lvgl_in_callback(vm)) return;
     mcs_lvgl_poll(vm);
 #if MCS_ENABLE_HAL
     if (!mcs_has_exception(vm)) mcs_hal_poll(vm);
@@ -364,6 +368,16 @@ int mcs_runtime_start(mcs_runtime_t* rt, const mcs_runtime_cfg_t* cfg) {
 bool mcs_runtime_step(mcs_runtime_t* rt, uint32_t timeout_ms) {
     if (!rt->running) return false;
     if (rt->cfg.idle) rt->cfg.idle(rt->cfg.ud);
+#if MCS_ENABLE_LVGL && MCS_LVGL_AUTO_HANDLER
+    /* Without the application task the shell's VM owns LVGL. Its scripts only serviced
+     * LVGL while they slept: once a GUI script returned (or between Studio commands) the
+     * screen froze and its buttons, timers and animations were dead. */
+    if (rt->vm && !rt->cfg.async_lvgl && mcs_get_ext(rt->vm, MCS_EXT_LVGL)) {
+        uint32_t next = mcs_lvgl_poll(rt->vm);
+        if (next < 2) next = 2;
+        if (next < timeout_ms) timeout_ms = next;
+    }
+#endif
 #if MCS_ENABLE_HAL
     if (rt->cfg.hal && timeout_ms > MCS_SLEEP_SLICE_MS) timeout_ms = MCS_SLEEP_SLICE_MS;
 #endif
@@ -381,6 +395,9 @@ void mcs_runtime_stop(mcs_runtime_t* rt) {
     if (mcs_threads_shutdown(2000)) return; /* do not free live workers' storage */
 #endif
     rt_free_vm(rt);
+#if MCS_ENABLE_LVGL
+    mcs_lvgl_fs_unregister(rt->shell.vfs);   /* LVGL outlives the runtime's file system */
+#endif
 #if MCS_ENABLE_FS
     if (!rt->cfg.fs_ops && rt->cfg.ramfs_size) mcs_ramfs_free(&rt->ramfs);
 #endif

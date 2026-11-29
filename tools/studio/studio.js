@@ -2512,6 +2512,8 @@ const App = {
       return;
     }
     await this.stopForUpload();
+    // newapp ends the application task too; the Run that follows starts the new one
+    if (dev.backgroundRun) this.releaseBackground();
     const r = await dev.op(() => dev.cmd("newapp", { idle: 0 }));
     if (r.status !== "OK") throw new Error("Cannot replace previous app: " + r.status.replace(/^ERR /, ""));
     this.projectRunning = false;
@@ -2597,26 +2599,42 @@ const App = {
         const tmp = "/.studio_run.cs";
         await this.stopForUpload();
         await dev.op(() => dev.put(tmp, enc.encode(code)));
-        await this.runPath(tmp, "selection", async () => { try { await dev.check("rm " + tmp); } catch {} });
+        // On async-LVGL firmware the shell VM has no LVGL: GUI code needs the application task.
+        await this.runPath(tmp, "selection", async () => { try { await dev.check("rm " + tmp); } catch {} },
+          { background: /\b(lv|LV)_\w/.test(code) });
         return true;
       }
       if (!(await this.saveBuild(project ? null : t, project, true))) return false;
       if (project) {
         await this.stopForUpload();
         const config = this.projectConfig();
+        if (dev.backgroundRun) this.releaseBackground();   // the device replaces the running application
         const r = await dev.op(() => dev.cmd("project " + config, { idle: 0 }));
         if (r.status !== "OK") throw new Error("Cannot start " + config + ": " + r.status.replace(/^ERR /, "") + " (Project mode needs current MicroCS firmware.)");
-        this.projectRunning = true;
-        term.line("▶ project " + config + " — only jobs.cfg jobs were scheduled", "info");
-        term.write(new TextDecoder().decode(r.out)); this.updateButtons();
+        const out = new TextDecoder().decode(r.out);
+        const task = /(?:^|\n)task (\d+)\s*(?:\n|$)/.exec(out);
+        if (task) {          // async-LVGL firmware: the jobs run on the application task
+          term.line("▶ project " + config + " — jobs.cfg jobs run on the application task", "info");
+          const rest = out.slice(0, task.index) + out.slice(task.index + task[0].length);
+          if (rest.trim()) term.write(rest);
+          this.trackBackground(+task[1]);
+        } else {
+          this.projectRunning = true;
+          term.line("▶ project " + config + " — only jobs.cfg jobs were scheduled", "info");
+          term.write(out);
+        }
+        this.updateButtons();
       } else if (t?.path) await this.runPath(t.path);
       return true;
     });
   },
-  async runPath(path, label, after) {
+  async runPath(path, label, after, opts = {}) {
+    const background = this.capabilities?.get("Runtime.AsyncRun") === true && (label !== "selection" || opts.background);
+    // runbg replaces the running application on the device (it stops it and waits), so
+    // Run / F5 while a GUI is up just restarts it, as Run does for a foreground script.
+    if (background && dev.backgroundRun) this.releaseBackground();
     if (dev.running) { toast("A script is still running - Stop it first.", "err"); return; }
-    if (this.capabilities?.get("Runtime.AsyncRun") === true && label !== "selection")
-      return this.runBackground(path, label, after);
+    if (background) return this.runBackground(path, label, after);
     ed.setError(0);
     const t0 = performance.now();
     const dec = new TextDecoder();
@@ -2657,7 +2675,7 @@ const App = {
     term.line(`▶ run ${label || path}`, "info");
     const r = await dev.op(async () => {
       await dev.check("logmode framed");
-      return dev.cmd("runbg " + path);
+      return dev.cmd("runbg " + path, { idle: 8000 });   // stops a running application first (up to 3 s)
     });
     if (r.status !== "OK") throw new Error(r.status.replace(/^ERR /, ""));
     const text = new TextDecoder().decode(r.out);
@@ -2666,6 +2684,11 @@ const App = {
     const startupOutput = text.slice(0, m.index) + text.slice(m.index + m[0].length);
     if (startupOutput.trim()) term.write(startupOutput);
     this.trackBackground(+m[1], after);
+  },
+  /* forget the tracked application task without waiting for it (it is being replaced) */
+  releaseBackground() {
+    this.activeRunToken = null; dev.backgroundRun = false; dev.running = false;
+    this.updateButtons();
   },
   trackBackground(id, after) {
     const epoch = dev.epoch;
@@ -2705,7 +2728,8 @@ const App = {
   async stop() {
     this.workflowCancelled = true;
     if (dev.backgroundRun) {
-      try { await dev.op(() => dev.check("runstop")); } catch (e) { toast(e.message, "err"); }
+      // synchronous on the device: OK means the GUI is gone and its files are released
+      try { await dev.op(() => dev.check("runstop", { idle: 8000 })); } catch (e) { toast(e.message, "err"); }
     } else dev.stop();
     term.line("^C", "warn");
     if (this.projectRunning && dev.connected) {

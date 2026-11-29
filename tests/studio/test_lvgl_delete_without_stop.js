@@ -52,10 +52,14 @@ proc.on('exit', (code, signal) => { if (!closing) errors.push('runtime exited: '
   assert.strictEqual(Buffer.from(bytes).toString('utf8'), '// another file\n', 'download remains byte-exact while GUI outputs');
   const beatsBefore = await page.evaluate(() => ($('term').innerText.match(/GUI_TIMER/g) || []).length);
   await page.waitForFunction(n => ($('term').innerText.match(/GUI_TIMER/g) || []).length > n, beatsBefore, { timeout: 5000 });
-  await page.evaluate(() => App.stop());
-  await page.waitForFunction(() => !dev.running, null, { timeout: 10000 });
+  // Run while the GUI is up replaces it, like Run of a foreground script: no Stop first, no toast.
+  await page.evaluate(() => { window.__toasts = []; const t = window.toast; window.toast = (m, k) => { window.__toasts.push(String(m)); return t(m, k); }; });
   await page.evaluate(() => App.workflow(() => App.runPath('/tight.cs')));
   await page.waitForFunction(() => dev.running && $('term').innerText.includes('TIGHT_STARTED'), null, { timeout: 10000 });
+  assert(!(await page.evaluate(() => window.__toasts)).some(m => /still running/i.test(m)), 'Run must replace the running GUI');
+  const timersAtReplace = await page.evaluate(() => ($('term').innerText.match(/GUI_TIMER/g) || []).length);
+  await new Promise(r => setTimeout(r, 600));
+  assert.strictEqual(await page.evaluate(() => ($('term').innerText.match(/GUI_TIMER/g) || []).length), timersAtReplace, 'the replaced GUI must have stopped');
   await page.waitForFunction(() => $('term').innerText.includes('TIGHT_TIMER') && $('term').innerText.includes('SCHED_TIMER'), null, { timeout: 10000 });
   await page.evaluate(() => { window.__tightDelete = App.remove('/tight-delete.cs', false); });
   await page.waitForSelector('#modalBg.show');
@@ -71,7 +75,7 @@ proc.on('exit', (code, signal) => { if (!closing) errors.push('runtime exited: '
   await page.evaluate(() => App.stop());
   await page.waitForFunction(() => !dev.running, null, { timeout: 10000 });
   assert.deepStrictEqual(errors, []);
-  console.log('PASS concurrent LVGL, scheduler and deletion in sleeping and tight loops; Stop interrupts a busy callback');
+  console.log('PASS concurrent LVGL, scheduler and deletion in sleeping and tight loops; Run replaces a running GUI; Stop interrupts a busy callback');
 })().catch(async e => { console.error(e); if (page) console.error('STATE', await page.evaluate(() => ({running: dev.running, background: dev.backgroundRun, caps: [...(App.capabilities || [])], term: $('term').innerText.slice(-3000)})).catch(() => null)); process.exitCode = 1; }).finally(async () => {
   closing = true; try { if (browser) await browser.close(); } finally { proc.stdin.destroy(); proc.kill(); }
 });

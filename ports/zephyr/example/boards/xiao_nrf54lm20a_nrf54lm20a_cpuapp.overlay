@@ -1,0 +1,77 @@
+/* MicroCS on the Seeed Studio XIAO nRF54LM20A (Zephyr 4.5+: xiao_nrf54lm20a/nrf54lm20a/cpuapp).
+ * The board files already set up most of it; this overlay names the buses for C# and gives the
+ * files more room than the board's 36 KB storage_partition.
+ *
+ *   Console       UART20 = the on-board USB debugger's serial port (P1.11 TX, P1.10 RX), 115200
+ *   UART.Open(1)  UART21 = XIAO D6 (P1.08 TX) / D7 (P1.09 RX)
+ *   I2C.Open(0)   I2C22  = XIAO D4 (P1.03 SDA) / D5 (P1.07 SCL), 400 kHz
+ *   I2C.Open(1)   I2C30  = the on-board LSM6DS3TR-C IMU at 0x6A (P0.08 SDA / P0.07 SCL)
+ *   SPI bus 0     SPI23  = XIAO D8 (P1.04 SCK) / D9 (P1.05 MISO) / D10 (P1.06 MOSI)
+ *   ADC.Read(0..7) AIN0..AIN7 (the board's channels, 12 bit with 8x oversampling, 0..3.6 V)
+ *   PWM.Set(0..2) PWM20 = the RGB LED (blue P1.23, red P1.22, green P1.24; active low)
+ *   Microphone 0  PDM20 = the on-board MSM261 PDM microphone (CLK P1.13, DIN P1.14), powered
+ *                 from the nPM1300 LDO1 (board files: boot-on, 3.3 V)
+ *   Pin names     "LED0" blue, "LED1" red, "LED2" green (active low), "SW0" = the user button P0.09
+ *   Files         LittleFS on 996 KB of RRAM at 0x100000, BLE bonds in 16 KB at 0x1F9000
+ *   Firmware      mcs_code_partition, 1024 KB from 0x0 (CONFIG_USE_DT_CODE_PARTITION=y)
+ * The PWM LED channels and the "LED" GPIO names drive the same pins - use one or the other.
+ * The board's 64 Mbit PY25Q64 SPI flash (SPI00) stays off. */
+#include <zephyr/dt-bindings/pwm/pwm.h>
+
+/ {
+	chosen {
+		zephyr,code-partition = &mcs_code_partition;
+		zephyr,settings-partition = &settings_partition;
+	};
+
+	aliases {
+		mcs-uart1 = &uart21;
+		mcs-i2c0 = &i2c22;
+		mcs-i2c1 = &i2c30;
+		mcs-spi0 = &spi23;
+		mcs-mic0 = &pdm20;
+	};
+
+	zephyr,user {
+		io-channels = <&adc 0>, <&adc 1>, <&adc 2>, <&adc 3>,
+			      <&adc 4>, <&adc 5>, <&adc 6>, <&adc 7>;
+		pwms = <&pwm20 0 PWM_MSEC(20) PWM_POLARITY_INVERTED>,
+		       <&pwm20 1 PWM_MSEC(20) PWM_POLARITY_INVERTED>,
+		       <&pwm20 2 PWM_MSEC(20) PWM_POLARITY_INVERTED>;
+	};
+};
+
+/delete-node/ &boot_partition;
+/delete-node/ &slot0_partition;
+/delete-node/ &slot1_partition;
+/delete-node/ &storage_partition;
+
+&cpuapp_rram {
+	partitions {
+		mcs_code_partition: partition@0 {
+			compatible = "zephyr,mapped-partition";
+			label = "microcs-firmware";
+			reg = <0x0 DT_SIZE_K(1024)>;
+		};
+
+		storage_partition: partition@100000 {
+			compatible = "zephyr,mapped-partition";
+			label = "storage";
+			reg = <0x100000 DT_SIZE_K(996)>;
+		};
+
+		settings_partition: partition@1f9000 {
+			compatible = "zephyr,mapped-partition";
+			label = "settings";
+			reg = <0x1f9000 DT_SIZE_K(16)>;
+		};
+	};
+};
+
+&pdm20 {
+	status = "okay";
+};
+
+&wdt31 {
+	status = "okay";
+};

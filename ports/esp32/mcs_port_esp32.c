@@ -1202,12 +1202,25 @@ static int con_usb_read(void* ud, uint8_t* buf, size_t n, uint32_t timeout_ms) {
     int r = usb_serial_jtag_read_bytes(buf, n, ms_ticks(timeout_ms));
     return r < 0 ? 0 : r;
 }
+/* Output is dropped only when no host reads it. A host that reads slowly (Studio
+ * while a GUI application prints, worker lines hex-framed to twice their size) used
+ * to lose bytes after one 50 ms stall - among them the shell's \x04OK / \x04ERR
+ * replies, so Studio waited, timed out and reported a delete or an upload as failed
+ * that had in fact happened. */
+#ifndef MCS_ESP32_USB_WRITE_STALL_MS
+#define MCS_ESP32_USB_WRITE_STALL_MS 1000
+#endif
 static void con_usb_write(void* ud, const char* s, size_t n) {
     (void)ud;
+    uint32_t stalled = 0;
     while (n) {
         int w = usb_serial_jtag_write_bytes(s, n, ms_ticks(50));
-        if (w <= 0) return;           /* host not listening: drop */
-        s += w; n -= (size_t)w;
+        if (w > 0) { s += w; n -= (size_t)w; stalled = 0; continue; }
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 0)
+        if (!usb_serial_jtag_is_connected()) return;       /* nobody listening: drop */
+#endif
+        stalled += 50;
+        if (stalled >= MCS_ESP32_USB_WRITE_STALL_MS) return;  /* host attached but not reading */
     }
 }
 #endif

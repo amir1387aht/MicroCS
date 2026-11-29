@@ -150,7 +150,8 @@ static const mcs_hal_t board = {
      * read/close, qspi_open/command, can_open/send/recv, wdt_start/feed, rtc_get/set,
      * delay_us, reset, unique_id, cpu_hz, poll_event; v3: uart/qspi/pwm/adc_configure,
      * dma_alloc/free/align, dma_abort, i2c_transfer_async, uart_write/read_async,
-     * qspi_command_async. Addressable LEDs, displays, sensors ...
+     * qspi_command_async; v7: mic_open/read/close + mic_count (PDM microphones, 16-bit PCM).
+     * Addressable LEDs, displays, sensors ...
      * are drivers (below), not HAL members. */
 };
 

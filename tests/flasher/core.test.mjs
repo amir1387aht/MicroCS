@@ -17,11 +17,25 @@ const boards = JSON.parse(
   await readFile(new URL("../../tools/flasher/boards.json", import.meta.url)),
 );
 test("registry covers every release target, without claiming generic Arduino/Zephyr images", () => {
-  assert.equal(boards.length, 22);
-  assert.equal(new Set(boards.map((b) => b.id)).size, 22);
+  assert.equal(boards.length, 25);
+  assert.equal(new Set(boards.map((b) => b.id)).size, 25);
   assert.equal(boards.filter((b) => b.family === "ESP32").length, 10);
   assert.equal(boards.filter((b) => b.family === "RP2").length, 5);
   assert.equal(boards.filter((b) => b.family === "STM32").length, 7);
+  // the Zephyr release images: MCUboot + MicroCS for the nRF54LM20 DK (slot 0 = 960 KB), the
+  // XIAO nRF54LM20A V1 over its SWD debugger (raw, 1 MB firmware area) and V2 (SWD first install
+  // of MCUboot + MicroCS, then MCUboot over USB, slot 0 = 928 KB)
+  assert.deepEqual(
+    boards.filter((b) => b.family === "NRF").map((b) => [b.id, b.capacity, b.headerSize, b.methods, b.swd?.limit, b.swd?.variant]),
+    [
+      ["nrf54lm20dk", 983040, 2048, ["mcuboot"], undefined, undefined],
+      ["xiao_nrf54lm20a", 1048576, undefined, ["swd"], 1048576, undefined],
+      ["xiao_nrf54lm20a_v2", 950272, 2048, ["swd", "mcuboot"], 1048576, "full"],
+    ],
+  );
+  for (const b of boards.filter((x) => x.methods.includes("swd"))) assert.deepEqual(b.swd.parts, [0x054bc20a]);
+  assert.equal(boards.find((b) => b.id === "xiao_nrf54lm20a_v2").swd.mcubootAt, 0x18000);
+  assert.equal(boards.find((b) => b.id === "xiao_nrf54lm20a_v2").usbBootloader, true);
 });
 test("ESP target matching is exact, including C6 vs C61", () => {
   assertChip("ESP32-C61", "esp32c61");

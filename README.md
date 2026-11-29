@@ -312,7 +312,12 @@ from a single capital letter (`P` suggests `Path`). See the
 **Ready-to-flash firmware** in every [release](https://github.com/amir1387aht/MicroCS/releases/latest):
 Raspberry Pi Pico / Pico 2 / Pico W / Pico 2 W (with Wi-Fi) / RP2040-Zero (`.uf2`), ESP32 / S2 / S3 / C2 / C3 / C5 / C6 / C61 / H2 / P4 (`.bin`; Wi-Fi/ESP-NOW and BLE where the chip supports them) and the STM32
 boards Nucleo-F401RE / F411RE / F446RE / G474RE / L476RG / H743ZI and Black Pill F411CE
-(`.bin` / `.hex`, [details](ports/stm32/firmware/README.md)).
+(`.bin` / `.hex`, [details](ports/stm32/firmware/README.md)), and the Nordic nRF54LM20 DK
+(`.hex` with MCUboot once, then `.bin` updates from the Web Flasher; BLE, C# threads and the
+C# `Microphone` (PDM) class,
+[details](ports/zephyr/README.md#nrf54lm20a-nrf54lm20-dk)) and the Seeed Studio XIAO nRF54LM20A,
+V1 and V2 (installed from the Web Flasher over SWD - V1 through its own debugger - with the
+microphone, BLE and threads, [details](ports/zephyr/README.md#seeed-studio-xiao-nrf54lm20a)).
 
 Ready-made firmware projects: [`ports/rp2/example`](ports/rp2/example) (Pico / Pico 2 / Pico W),
 [`ports/esp32/example`](ports/esp32/example) (ESP-IDF), [`ports/stm32/example_main.c`](ports/stm32/example_main.c)
@@ -486,7 +491,8 @@ portal, MQTT publish, HTTPS download, ESP-NOW …).
 
 ## 🔵 Bluetooth LE
 
-ESP32 release images include NimBLE on BLE-capable chips (not S2 / P4). BLE is opt-in
+ESP32 release images include NimBLE on BLE-capable chips (not S2 / P4), the nRF54LM20 DK and
+XIAO nRF54LM20A images Zephyr's Bluetooth host and controller with bonds kept across resets. BLE is opt-in
 for custom builds: **Pico W / Pico 2 W** on BTstack, Zephyr boards (nRF52840 …) and Arduino boards with ArduinoBLE. Every role —
 advertiser (iBeacon, Eddystone), observer, peripheral with your own GATT services, central /
 GATT client — plus pairing, bonding and a Nordic UART serial port. `make mcs-ble` builds the PC
@@ -546,7 +552,7 @@ it is the default for `MICROCS_PORT=stm32` and on Zephyr.
 | **STM32** C0 · F0 · F1 · F2 · F3 · F4 · F7 · G0 · G4 · H5 · H7 · L0 · L1 · L4 · L5 · U5 · WB · WL — parts with ≥ 16 KB RAM and ≥ 64 KB flash ([list](ports/stm32/README.md#supported-parts)) | [`ports/stm32`](ports/stm32) | compiled `-Werror` against the official STM32Cube HAL of each family, with the default and the `auto` profile; [ready-to-flash firmware](ports/stm32/firmware/README.md) for 7 boards built, the F4 and H743 images booted in the Renode emulator (REPL, files in internal flash) |
 | **ESP32** · S2 · S3 · C2 · C3 · C5 · C6 · C61 · H2 · P4 — Wi-Fi + networking on every chip with a radio | [`ports/esp32`](ports/esp32) | example firmware (Wi-Fi, TLS, LittleFS) built with ESP-IDF 5.3 for ESP32, S3, C2, C3, C6 |
 | **RP2040 / RP2350** (Pico, Pico 2, Pico W, Pico 2 W — Wi-Fi on the W boards) | [`ports/rp2`](ports/rp2) | complete firmware built with pico-sdk for `pico`, `pico2`, and `pico_w` / `pico2_w` with Wi-Fi |
-| Every **Zephyr** board (nRF52/53/54, NXP, STM32, SAM, RP2040, …) | [`ports/zephyr`](ports/zephyr) | Zephyr 4.1 firmware built for `native_sim`, nRF52840 DK (UART + USB), Pico, Nucleo-F429ZI; the `native_sim` build is run (REPL, Studio protocol, LittleFS, jobs) |
+| Every **Zephyr** board (nRF52/53/54, NXP, STM32, SAM, RP2040, …) | [`ports/zephyr`](ports/zephyr) | Zephyr 4.1 firmware built for `native_sim`, nRF52840 DK (UART + USB), Pico, Nucleo-F429ZI; Zephyr 4.5.0 for the nRF54LM20 DK and Seeed XIAO nRF54LM20A (UART + USB, BLE, PDM microphone, threads, TDM, MCUboot release images, the XIAO's SWD release image); the `native_sim` builds are run (REPL, Studio protocol, LittleFS, jobs) |
 | **Apache NuttX** (every board with a POSIX-style console; simulator) | [`ports/nuttx`](ports/nuttx) | 🧪 NuttX 12.11 simulator: `mcs`, threads and opt-in GPIO character-device access; no physical-board validation yet (`make nuttx-test`) |
 | Every 32-bit **Arduino** core (ESP32, RP2040, SAMD, nRF52, STM32duino, Teensy, UNO R4) | [`ports/arduino`](ports/arduino) | every example compiled for ESP32, S3, C3, Pico, Pico 2, Nano 33 BLE |
 | Bare-metal Cortex-M0/M4/M33 reference firmware | [`ports/cortex-m`](ports/cortex-m) | built and executed by `make cm-check` |

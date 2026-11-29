@@ -12,6 +12,9 @@
 #if MCS_ENABLE_THREADS
 #include "mcs_threads.h"
 #endif
+#if MCS_ENABLE_LVGL
+#include "mcs_lvgl.h"
+#endif
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -94,7 +97,12 @@ int mcs_shell_readline(mcs_shell_t* sh, char* buf, size_t cap) {
             int r = sh->t.read(sh->t.ud, sh->in, sizeof sh->in, 20);
             if (r < 0) { if (n) break; return -1; }
             sh->in_len = (uint16_t)r;
-            /* while waiting: time limit, idle work and Ctrl-C via the VM hook */
+            /* while waiting: idle work (LVGL with MCS_LVGL_AUTO_HANDLER: the GUI stays alive
+             * during Console.ReadLine), time limit and Ctrl-C via the VM hook */
+            if (!r && sh->vm) {
+                void* iud; mcs_idle_fn idle = mcs_get_idle(sh->vm, &iud);
+                if (idle) { idle(sh->vm, iud); if (mcs_has_exception(sh->vm)) return -1; }
+            }
             if (!r && mcs_safepoint(sh->vm)) return -1;
             continue;
         }
@@ -113,8 +121,37 @@ int mcs_shell_readline(mcs_shell_t* sh, char* buf, size_t cap) {
 
 static bool exists(mcs_shell_t* sh, const char* p) { mcs_vfs_stat_t st; return !mcs_vfs_stat(sh->vfs, p, &st) && !st.is_dir; }
 
+/* LVGL keeps image files open in its cache (and serves stale pixels from it). Before a
+ * file is deleted, renamed or replaced, ask the task that owns LVGL to let go of them:
+ * otherwise `rm` of an image a GUI shows fails (RAM fs: access denied) and an uploaded
+ * image would never appear. */
+static void release_files(mcs_shell_t* sh) {
+#if MCS_ENABLE_LVGL
+    mcs_lvgl_release_files();
+#endif
+    /* A stopped script's FileStreams stay open until the GC finalizes them: the VM is
+     * kept (an LVGL app's callbacks live in it). ESP-IDF's LittleFS refuses to delete or
+     * rename a file with an open descriptor, so collect them first. The shell VM is idle
+     * here (commands run between scripts). */
+    if (sh->vm && !mcs_running(sh->vm)) mcs_gc(sh->vm);
+}
+/* a file operation that ESP-IDF LittleFS refused because the file is open: release
+ * what MicroCS holds and try once more */
+static int retry_busy(mcs_shell_t* sh, int e) {
+    if (e != MCS_VFS_EBUSY) return 0;
+    release_files(sh);
+    return 1;
+}
+
 #if MCS_ENABLE_THREADS
-static const char* start_background(mcs_shell_t* sh, const char* path, const char* boot, bool jobs) {
+/* Stop the application task and wait for it to end (its GUI is cleaned up by then).
+ * The record is kept so runstat can still report how it ended. */
+static const char* stop_background(mcs_shell_t* sh, uint32_t timeout_ms) {
+    if (!sh->async_worker) return NULL;
+    mcs_thread_stop(sh->async_worker);
+    return mcs_thread_join(sh->async_worker, timeout_ms) ? NULL : "the running application did not stop";
+}
+static const char* start_background(mcs_shell_t* sh, const char* path, const char* boot, bool jobs, const char* project) {
     if (!sh->async_setup) return "background application is unavailable";
     if (sh->async_worker) {
         mcs_thread_info_t info;
@@ -131,8 +168,12 @@ static const char* start_background(mcs_shell_t* sh, const char* path, const cha
     spec.setup = sh->async_setup; spec.setup_ud = sh->async_ud;
     spec.poll = sh->async_poll; spec.poll_ud = sh->async_poll_ud;
     spec.application = true;
-    spec.boot_path = boot; spec.load_boot_jobs = jobs;
+    spec.boot_path = boot; spec.load_boot_jobs = jobs; spec.jobs_path = project;
+    /* the GUI and LVGL's rendering live on this task: give it room, but fall back to
+     * the ordinary thread size where the larger block does not exist */
+    spec.heap_size = MCS_APP_THREAD_HEAP; spec.stack_size = MCS_APP_THREAD_STACK;
     int id = mcs_thread_start(&spec);
+    if (id == -2) { spec.heap_size = 0; spec.stack_size = 0; id = mcs_thread_start(&spec); }
     if (id < 0) return mcs_thread_strerror(id);
     sh->async_worker = id;
     return NULL;
@@ -181,7 +222,7 @@ void mcs_shell_boot(mcs_shell_t* sh, bool run_scripts) {
             const char* boot = exists(sh, "/boot.mcsb") ? "/boot.mcsb" : exists(sh, "/boot.cs") ? "/boot.cs" : NULL;
             const char* main = exists(sh, "/main.mcsb") ? "/main.mcsb" : exists(sh, "/main.cs") ? "/main.cs" : NULL;
             if (boot || main || exists(sh, "/jobs.cfg")) {
-                const char* e = start_background(sh, main, boot, true);
+                const char* e = start_background(sh, main, boot, true, NULL);
                 if (e) outf(sh, "application startup failed: %s\n", e);
             }
         } else
@@ -250,6 +291,7 @@ static void cmd_put(mcs_shell_t* sh, const char* path, const char* len_s, const 
         outf(sh, EOT "ERR not enough space: %lu bytes, %lu free\n", n, (unsigned long)st.free);
         return;
     }
+    release_files(sh);
     if (mcs_vfs_check_space(sh->vfs, path, n, true)) mcs_vfs_remove(sh->vfs, path);
     mcs_vfs_file_t f;
     int e = mcs_vfs_open(sh->vfs, tmp, MCS_VFS_WRITE, &f);
@@ -280,8 +322,12 @@ static void cmd_put(mcs_shell_t* sh, const char* path, const char* len_s, const 
     /* replace atomically where the backend allows: a failed upload never
      * leaves a half-written script in place */
     if (!e) {
-        mcs_vfs_remove(sh->vfs, path);
-        e = mcs_vfs_rename(sh->vfs, tmp, path);
+        release_files(sh);   /* the transfer took a while: the GUI may have reopened it */
+        /* the old file must really be gone: rename refuses an existing target, and on
+         * ESP-IDF LittleFS removing an open file fails - report that, not "already exists" */
+        int r = mcs_vfs_remove(sh->vfs, path);
+        if (retry_busy(sh, r)) r = mcs_vfs_remove(sh->vfs, path);
+        e = r && r != MCS_VFS_ENOENT ? r : mcs_vfs_rename(sh->vfs, tmp, path);
     }
     if (e) { mcs_vfs_remove(sh->vfs, tmp); err(sh, mcs_vfs_strerror(e)); return; }
     ok(sh);
@@ -519,10 +565,13 @@ static void dispatch(mcs_shell_t* sh, char* line) {
     int argc = 0;
     for (char* p = strtok(line, " "); p && argc < 4; p = strtok(NULL, " ")) argv[argc++] = p;
     const char* c = argv[0];
-    if (!sh->vm && strcmp(c, "newapp") && strcmp(c, "info") && strcmp(c, "mem") &&
-        strcmp(c, "help") && strcmp(c, "quit") && strcmp(c, "exit")) {
-        err(sh, "VM unavailable; newapp retries"); return;
-    }
+    /* Only commands that run C# need the VM. When re-creating it failed (newapp ran out
+     * of memory - easy on an ESP32 whose LVGL holds internal RAM), files must still be
+     * listed, deleted, uploaded and downloaded: that is how the user frees the device. */
+    static const char* const vm_cmds[] = { "run", "check", "project", "every", "after", "jobs", "cancel", "caps", "repl", NULL };
+    bool need_vm = false;
+    for (int i = 0; vm_cmds[i]; i++) if (!strcmp(c, vm_cmds[i])) need_vm = true;
+    if (!sh->vm && need_vm) { err(sh, "VM unavailable; newapp retries"); return; }
     if (!strcmp(c, "newapp")) {
         if (argc != 1 || !sh->prepare_application) { err(sh, "newapp requires a complete runtime"); return; }
         if (prepare_application(sh)) ok(sh);
@@ -546,7 +595,10 @@ static void dispatch(mcs_shell_t* sh, char* line) {
     else if (!strcmp(c, "get")) cmd_get(sh, argv[1]);
     else if (!strcmp(c, "rm")) {
         if (argc < 2) { err(sh, "usage: rm <path>"); return; }
-        if ((e = mcs_vfs_remove(sh->vfs, argv[1]))) err(sh, mcs_vfs_strerror(e)); else ok(sh);
+        release_files(sh);
+        e = mcs_vfs_remove(sh->vfs, argv[1]);
+        if (retry_busy(sh, e)) e = mcs_vfs_remove(sh->vfs, argv[1]);
+        if (e) err(sh, mcs_vfs_strerror(e)); else ok(sh);
     } else if (!strcmp(c, "df")) {
         if ((e = cmd_df(sh, argv[1]))) err(sh, mcs_vfs_strerror(e)); else ok(sh);
     } else if (!strcmp(c, "mkdir")) {
@@ -554,7 +606,10 @@ static void dispatch(mcs_shell_t* sh, char* line) {
         if ((e = mcs_vfs_mkdir(sh->vfs, argv[1]))) err(sh, mcs_vfs_strerror(e)); else ok(sh);
     } else if (!strcmp(c, "mv")) {
         if (argc < 3) { err(sh, "usage: mv <from> <to>"); return; }
-        if ((e = mcs_vfs_rename(sh->vfs, argv[1], argv[2]))) err(sh, mcs_vfs_strerror(e)); else ok(sh);
+        release_files(sh);
+        e = mcs_vfs_rename(sh->vfs, argv[1], argv[2]);
+        if (retry_busy(sh, e)) e = mcs_vfs_rename(sh->vfs, argv[1], argv[2]);
+        if (e) err(sh, mcs_vfs_strerror(e)); else ok(sh);
 #if MCS_ENABLE_COMPILER
     } else if (!strcmp(c, "check")) {
         if (argc != 2) { err(sh, "usage: check <source.cs>"); return; }
@@ -564,6 +619,16 @@ static void dispatch(mcs_shell_t* sh, char* line) {
     } else if (!strcmp(c, "project")) {
         if (!sh->sched || argc != 2) { err(sh, "usage: project <jobs.cfg> (requires scheduler)"); return; }
         if (!exists(sh, argv[1])) { err(sh, "no such file"); return; }
+#if MCS_ENABLE_THREADS
+        if (sh->async_setup) {   /* the project's jobs need the application task (LVGL) */
+            const char* failure = stop_background(sh, 3000);
+            if (!failure) failure = start_background(sh, NULL, NULL, false, argv[1]);
+            if (failure) { err(sh, failure); return; }
+            outf(sh, "task %d\n", sh->async_worker);
+            ok(sh);
+            return;
+        }
+#endif
         if (!prepare_application(sh)) return;
         char* text; size_t len;
         e = mcs_vfs_read_file(sh->vfs, argv[1], &text, &len);
@@ -584,7 +649,9 @@ static void dispatch(mcs_shell_t* sh, char* line) {
         if (!sh->async_setup) { err(sh, "background application is unavailable"); return; }
         if (argc != 2) { err(sh, "usage: runbg <path>"); return; }
         if (!exists(sh, argv[1])) { err(sh, "no such file"); return; }
-        const char* failure = start_background(sh, argv[1], NULL, false);
+        /* Run replaces the running application, as `run` does for the shell VM */
+        const char* failure = stop_background(sh, 3000);
+        if (!failure) failure = start_background(sh, argv[1], NULL, false, NULL);
         if (failure) { err(sh, failure); return; }
         outf(sh, "task %d\n", sh->async_worker);
         ok(sh);
@@ -605,8 +672,9 @@ static void dispatch(mcs_shell_t* sh, char* line) {
         ok(sh);
     } else if (!strcmp(c, "runstop")) {
         if (!sh->async_setup || argc != 1) { err(sh, "background application is unavailable"); return; }
-        if (sh->async_worker) mcs_thread_stop(sh->async_worker);
-        ok(sh);
+        /* synchronous: when OK arrives the GUI is gone and its files are released */
+        const char* failure = stop_background(sh, 3000);
+        if (failure) err(sh, failure); else ok(sh);
     } else if (!strcmp(c, "logmode")) {
         if (!sh->async_setup || argc != 2 || (strcmp(argv[1], "framed") && strcmp(argv[1], "plain"))) {
             err(sh, "usage: logmode framed|plain"); return;

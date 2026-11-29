@@ -25,6 +25,11 @@ number or "supported" claim in the docs points at a test or a measurement.
 | `make file-streams-test` | Bounded transfer reads from a synthetic 64 MiB file, partial/error paths, access/lock checks, mount-dispatch stability and handle cleanup in a hard 64 KiB VM pool | C compiler |
 | `make tinyfs-test` | TinyFS regression/power-cut fixtures and sequential stream writes/random-access reads | C compiler |
 | `make bench` | startup / compile / image load / run timings | — |
+| `python3 tests/zephyr/test_nrf54_board.py` (in `make docs-check`) | nRF54LM20 DK / XIAO nRF54LM20A board files: no pin claimed twice (with the TDM and PDM overlays too), PWM / TDM / PDM in the P1/P3 domain, the RRAM split, the MCUboot release layout and the Web Flasher's slot size | python3 |
+| `python3 tests/zephyr/test_microphone.py` (in `make docs-check`) | the `Microphone` feature where no compiler can check it: HAL v7 layout, capability, C# table vs docs, the Zephyr DMIC backend and the board wiring | python3 |
+| `python3 tests/zephyr/test_nrf54_release.py` (in `make docs-check`) | XIAO nRF54LM20A release firmware: the V1 raw layout and V2 MCUboot layout (app and bootloader overlays agree, slot 0 ends at the file system) against `boards.json`, `check_nrf54_image.py` and the build script; MCUboot's USB recovery settings; `check_nrf54_image.py` on good and bad images; the release matrix | python3 |
+| `cd tools/flasher && npm test` | Web Flasher units incl. `tests/flasher/nrf.test.mjs`: CRC-16, CBOR, SMP framing against MCUboot's line rules, MCUboot image parsing, and a simulated MCUboot (upload, restart into recovery, BUTTON 0 wait, wrong bootloader refused, corrupt write, lost answers, errors, the XIAO V2's USB bootloader re-enumerating); `tests/flasher/swd.test.mjs`: SWD sequences, CMSIS-DAP interface choice, and a simulated probe + nRF54LM20A (install with files kept, 64 / 512-byte packets, locked chip without / with consent, wrong part, oversized image, readback mismatch, dormant debug port) | node 22 |
+| CI `zephyr-nrf54` job | Zephyr 4.5.0: the nRF54LM20 DK (UART / USB console, threads, BLE, PDM microphone, TDM, TinyFS, poweroff, nRF54LM20B, the MCUboot release image) and the XIAO nRF54LM20A (microphone, BLE + threads, the V1 and V2 release images); `native_sim` smoke test | Zephyr SDK downloaded in CI |
 
 ## Script tests (`tests/`)
 
@@ -47,6 +52,8 @@ number or "supported" claim in the docs points at a test or a measurement.
 | `t15_hal_v2` | HAL v2: `Pin`, pin names, interrupts (1- and 2-argument handlers), timers, user events, UART frames/`ReadLine`/`OnReceive`, `I2cDevice` registers, `SpiDevice`, ADC/DAC, PWM servo/tone, I²S, QSPI flash, CAN frames, watchdog, RTC, `Hal.*` |
 | `t16_bytes` | `Encoding.UTF8`/`ASCII`, `BitConverter` |
 | `t24_net` | `Wifi` (scan, connect errors, options, static IP, saved networks, soft AP, events), `EspNow`, `Ntp`, `Mdns`, `Ping` on the `--sim` radio; `TcpClient` / `TcpListener` / `UdpClient` over loopback; `Dns`, `Http` helpers |
+| `t37_microphone` | `Microphone` (HAL v7) on the simulator's 1 kHz tone: mono / stereo samples, `Level` RMS, `ReadBytes`, closed-stream and range errors |
+| `t38_bootloader` | `Hal.Bootloader()` / `Hal.Has("Bootloader")` on a board without a bootloader (NotSupportedException) |
 | `t25_json` | `Json.Parse` / `Stringify` (indent, unicode, numbers, objects, `HashSet` / `Stack`), `JsonSerializer`, `FormatException` |
 | `t_file_streams` | first/next 50-byte chunks, buffer offsets, EOF, seek/position, byte I/O, mode/access errors, append, sparse RAMFS writes and disposal |
 | `err_*` | compile errors, runtime errors, member errors, limits — exact diagnostics |

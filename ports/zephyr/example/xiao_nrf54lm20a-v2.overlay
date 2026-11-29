@@ -1,0 +1,36 @@
+/* MicroCS release layout on the XIAO nRF54LM20A V2: MCUboot + MicroCS (after
+ * boards/xiao_nrf54lm20a_nrf54lm20a_cpuapp.overlay and xiao_nrf54lm20a-v2-hw.overlay;
+ * tools/build_nrf54_firmware.sh --target xiao_nrf54lm20a_v2). MCUboot gets
+ * mcuboot/xiao_nrf54lm20a-v2.overlay with the same addresses.
+ *
+ *   0x000000  boot_partition       96 KB  MCUboot, serial recovery on USB (CDC ACM)
+ *   0x018000  slot0_partition     928 KB  MicroCS (signed image, 2 KB MCUboot header)
+ *   0x100000  storage_partition   996 KB  LittleFS - same place as on V1 and the DK
+ *   0x1F9000  settings_partition   16 KB  BLE bonds (ZMS)
+ *
+ * MCUboot carries a USB stack, hence 96 KB instead of the DK's 62 KB. Single-slot MCUboot:
+ * updates are written over slot 0 by serial recovery (the Web Flasher, mcumgr), never by the
+ * running firmware. This layout replaces Seeed's factory bootloader (installed once over SWD). */
+/delete-node/ &mcs_code_partition;
+
+&cpuapp_rram {
+	partitions {
+		boot_partition: partition@0 {
+			compatible = "zephyr,mapped-partition";
+			label = "mcuboot";
+			reg = <0x0 DT_SIZE_K(96)>;
+		};
+
+		slot0_partition: partition@18000 {
+			compatible = "zephyr,mapped-partition";
+			label = "image-0";
+			reg = <0x18000 DT_SIZE_K(928)>;
+		};
+	};
+};
+
+/ {
+	chosen {
+		zephyr,code-partition = &slot0_partition;
+	};
+};

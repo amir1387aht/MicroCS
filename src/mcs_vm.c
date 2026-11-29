@@ -26,6 +26,21 @@ static bool nuttx_stack_low(void) {
 }
 #endif
 #endif
+#if defined(MCS_NATIVE_STACK_HOOK) && MCS_NATIVE_STACK_HOOK
+bool mcs_port_native_stack_low(void);   /* supplied by the board port (Zephyr: thread stack bounds) */
+#endif
+/* Native stack nearly used up (NuttX, and ports defining MCS_NATIVE_STACK_HOOK, where the
+ * bounds are known; false elsewhere): the compiler checks it at every nesting level, the VM
+ * before nested script calls. */
+bool mcs_native_stack_low(void) {
+#if defined(__NuttX__) && !defined(CONFIG_DISABLE_PTHREAD)
+    return nuttx_stack_low();
+#elif defined(MCS_NATIVE_STACK_HOOK) && MCS_NATIVE_STACK_HOOK
+    return mcs_port_native_stack_low();
+#else
+    return false;
+#endif
+}
 #if MCS_ENABLE_FLOAT
 #include <math.h>
 #endif
@@ -2569,7 +2584,10 @@ void mcs_sleep(mcs_vm_t* vm, uint32_t ms) {
     uint32_t start = mcs_ticks(vm), left = ms;
     for (;;) {
         if (vm->idle_fn) { vm->idle_fn(vm, vm->idle_ud); if (vm->has_exc) return; }
-        if (mcs_safepoint(vm)) return;
+        /* The hook may service LVGL/scheduler callbacks. An exception raised by one
+         * must end the sleep: left pending, it silently disables every later
+         * callback (they refuse to run over a pending exception) until Sleep returns. */
+        if (mcs_safepoint(vm) || vm->has_exc) return;
         if (vm->cfg.ticks_fn) {
             uint32_t el = mcs_ticks(vm) - start;
             if (el >= ms) return;

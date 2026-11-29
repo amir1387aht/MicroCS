@@ -1,0 +1,154 @@
+/* MicroCS on the nRF54LM20 DK - application core of the nRF54LM20A (and nRF54LM20B):
+ * included by nrf54lm20dk_nrf54lm20a_cpuapp.overlay / nrf54lm20dk_nrf54lm20b_cpuapp.overlay.
+ * Pins below are the ones Zephyr's own nRF54LM20 DK tests use; copy this file for a custom
+ * nRF54LM20A board and change the psels.
+ *
+ *   Console       UART20 = the DK's J-Link VCOM (P1.16 TX, P1.17 RX), 115200 8N1 (board default)
+ *   UART.Open(1)  UART30: P0.06 TX, P0.07 RX (pins from the board files)
+ *   I2C.Open(0)   I2C21:  SDA P1.13, SCL P1.23 - internal pull-ups on; fit 4.7 kOhm for 400 kHz
+ *   SPI bus 0     SPI00 (up to 32 MHz): SCK P2.01, MOSI P2.02, MISO P2.04. Shared with the
+ *                 DK's MX25R64 flash, which stays deselected (CS P2.05 high); SpiDevice drives
+ *                 your own CS GPIO
+ *   ADC.Read(0)   AIN4 = P1.06    ADC.Read(1) AIN6 = P1.04    ADC.Read(2) VDD
+ *                 12 bit, gain 1/4 with the 0.9 V reference = 0..3.6 V (ADC.ReadMillivolts)
+ *   PWM.Set(0)    PWM20 channel 0 = LED1 (P1.25; do not also drive LED1 as a GPIO)
+ *   PWM.Set(1)    PWM21 channel 0 = P3.04 (expansion header)
+ *   Watchdog      WDT31
+ *   Pin names     "LED0".."LED3" = P1.22 P1.25 P1.27 P1.28 (active high)
+ *                 "SW0".."SW3"   = P1.26 P1.09 P1.08 P0.05 (active low: GPIO.InputPullUp)
+ *   Files         LittleFS / TinyFS / YAFFS2 on 996 KB of RRAM (storage_partition, 0x100000)
+ *   BLE bonds     settings_partition, 16 KB at 0x1F9000 (ZMS; CONFIG_BT_SETTINGS=y)
+ *   Firmware      mcs_code_partition, 1024 KB from 0x0 (CONFIG_USE_DT_CODE_PARTITION=y in the
+ *                 board .conf): a bigger image fails to link instead of overwriting the files.
+ *                 Release firmware (nrf54lm20dk-mcuboot.overlay) puts MCUboot in the first
+ *                 64 KB and MicroCS in 960 KB from 0x10000; the files stay where they are.
+ *
+ * nRF54L power domains: PWM20-22 and TDM reach only P1 and P3; P2 has no GPIOTE, so P2 pins
+ * cannot raise GPIO.OnChange interrupts or wake the chip. I2S (TDM): nrf54lm20dk-tdm.overlay.
+ * This layout replaces the MCUboot slots of the board files: build without sysbuild, or with
+ * tools/build_nrf54_firmware.sh for the MCUboot release layout. */
+#include <zephyr/dt-bindings/pwm/pwm.h>
+#include <zephyr/dt-bindings/adc/adc.h>
+#include <zephyr/dt-bindings/adc/nrf-saadc.h>
+
+/ {
+	chosen {
+		zephyr,code-partition = &mcs_code_partition;
+		zephyr,settings-partition = &settings_partition;
+	};
+
+	aliases {
+		mcs-uart1 = &uart30;
+		mcs-i2c0 = &i2c21;
+		mcs-spi0 = &spi00;
+	};
+
+	zephyr,user {
+		io-channels = <&adc 0>, <&adc 1>, <&adc 2>;
+		pwms = <&pwm20 0 PWM_MSEC(20) PWM_POLARITY_NORMAL>,
+		       <&pwm21 0 PWM_MSEC(20) PWM_POLARITY_NORMAL>;
+	};
+};
+
+/* ---------------------------------------------------------------- RRAM layout */
+/delete-node/ &boot_partition;
+/delete-node/ &slot0_partition;
+/delete-node/ &slot1_partition;
+/delete-node/ &storage_partition;
+
+&cpuapp_rram {
+	partitions {
+		mcs_code_partition: partition@0 {
+			compatible = "zephyr,mapped-partition";
+			label = "microcs-firmware";
+			reg = <0x0 DT_SIZE_K(1024)>;
+		};
+
+		storage_partition: partition@100000 {
+			compatible = "zephyr,mapped-partition";
+			label = "storage";
+			reg = <0x100000 DT_SIZE_K(996)>;
+		};
+
+		/* Zephyr settings (BLE identity and bonds); never the file system */
+		settings_partition: partition@1f9000 {
+			compatible = "zephyr,mapped-partition";
+			label = "settings";
+			reg = <0x1f9000 DT_SIZE_K(16)>;
+		};
+	};
+};
+
+/* ---------------------------------------------------------------- ADC */
+&adc {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	status = "okay";
+
+	channel@0 {
+		reg = <0>;
+		zephyr,gain = "ADC_GAIN_1_4";
+		zephyr,reference = "ADC_REF_INTERNAL";
+		zephyr,acquisition-time = <ADC_ACQ_TIME_DEFAULT>;
+		zephyr,input-positive = <NRF_SAADC_AIN4>; /* P1.06 */
+		zephyr,resolution = <12>;
+	};
+
+	channel@1 {
+		reg = <1>;
+		zephyr,gain = "ADC_GAIN_1_4";
+		zephyr,reference = "ADC_REF_INTERNAL";
+		zephyr,acquisition-time = <ADC_ACQ_TIME_DEFAULT>;
+		zephyr,input-positive = <NRF_SAADC_AIN6>; /* P1.04 */
+		zephyr,resolution = <12>;
+	};
+
+	channel@2 {
+		reg = <2>;
+		zephyr,gain = "ADC_GAIN_1_4";
+		zephyr,reference = "ADC_REF_INTERNAL";
+		zephyr,acquisition-time = <ADC_ACQ_TIME_DEFAULT>;
+		zephyr,input-positive = <NRF_SAADC_VDD>;
+		zephyr,resolution = <12>;
+	};
+};
+
+/* ---------------------------------------------------------------- I2C, UART, PWM, watchdog */
+&pinctrl {
+	i2c21_mcs_default: i2c21_mcs_default {
+		group1 {
+			psels = <NRF_PSEL(TWIM_SDA, 1, 13)>,
+				<NRF_PSEL(TWIM_SCL, 1, 23)>;
+			bias-pull-up;
+		};
+	};
+
+	i2c21_mcs_sleep: i2c21_mcs_sleep {
+		group1 {
+			psels = <NRF_PSEL(TWIM_SDA, 1, 13)>,
+				<NRF_PSEL(TWIM_SCL, 1, 23)>;
+			low-power-enable;
+		};
+	};
+};
+
+&i2c21 {
+	compatible = "nordic,nrf-twim";
+	status = "okay";
+	clock-frequency = <100000>;
+	pinctrl-0 = <&i2c21_mcs_default>;
+	pinctrl-1 = <&i2c21_mcs_sleep>;
+	pinctrl-names = "default", "sleep";
+};
+
+&uart30 {
+	status = "okay";
+};
+
+&pwm21 {
+	status = "okay";
+};
+
+&wdt31 {
+	status = "okay";
+};

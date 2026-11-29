@@ -35,7 +35,7 @@
 extern "C" {
 #endif
 
-#define MCS_HAL_API_VERSION 6
+#define MCS_HAL_API_VERSION 7
 
 /* v4: hardware power modes, also used as capability-mask bits. */
 enum { MCS_POWER_LIGHT = 1, MCS_POWER_DEEP = 2, MCS_POWER_SHUTDOWN = 4 };
@@ -102,6 +102,15 @@ typedef struct {
     uint8_t direction;    /* MCS_I2S_TX / RX / DUPLEX */
     uint8_t format;       /* MCS_I2S_PHILIPS ... */
 } mcs_i2s_cfg_t;
+
+/* v7: digital microphones (PDM). Samples are signed 16-bit PCM, interleaved L/R when
+ * stereo (the format every PDM decimator delivers: nRF PDM, ESP32 I2S-PDM, RP2 PIO ...). */
+typedef struct {
+    uint32_t sample_rate;  /* PCM rate, e.g. 16000 */
+    uint8_t channels;      /* 1 mono (the board's default channel), 2 stereo */
+    int8_t gain_db;        /* -20 .. +20 dB, 0 = hardware default */
+    uint8_t reserved[2];
+} mcs_mic_cfg_t;
 
 /* One QSPI / OSPI / dual-SPI command. Phases with 0 lines are skipped. */
 typedef struct {
@@ -431,6 +440,17 @@ typedef struct mcs_hal {
     int (*encoder_read)(void* ctx, void* handle, uint32_t* count);
     void (*encoder_close)(void* ctx, void* handle);
     const char* encoder_name;         /* e.g. "PCNT", "TIM"; NULL = "Hardware" */
+    /* v7: PDM microphones (C# Microphone). open starts capturing; read returns up to n bytes
+     * of 16-bit PCM (whole samples, waiting up to timeout_ms for the first), 0 on timeout;
+     * close stops the stream and frees the hardware. mic_count = number of microphones. */
+    int (*mic_open)(void* ctx, int mic, const mcs_mic_cfg_t* cfg);
+    int (*mic_read)(void* ctx, int mic, uint8_t* buf, size_t n, uint32_t timeout_ms);
+    int (*mic_close)(void* ctx, int mic);
+    uint8_t mic_count;
+    /* v7: restart into the bootloader that installs new firmware (MCUboot serial recovery on
+     * the nRF54 release firmware, a ROM bootloader ...) - C# Hal.Bootloader(), the Web Flasher.
+     * Normally does not return. NULL = unsupported. */
+    int (*bootloader)(void* ctx);
 } mcs_hal_t;
 
 /* Register the C# peripheral classes the board supports, plus `Hal` and the
@@ -562,6 +582,10 @@ typedef struct {
     /* v4: appended simulation state */
     int power_mode, power_pin, power_high;
     uint32_t power_ms, power_calls; /* simulated requests, not physical sleep */
+    /* v7: microphone 0 - a deterministic 1 kHz tone (amplitude 8000, DC offset +100) */
+    mcs_mic_cfg_t mic_cfg;
+    uint8_t mic_on;
+    uint32_t mic_pos;               /* next sample index */
 } mcs_hal_sim_t;
 void mcs_hal_sim_init(mcs_hal_t* hal, mcs_hal_sim_t* sim);
 

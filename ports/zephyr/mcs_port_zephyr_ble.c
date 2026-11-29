@@ -7,12 +7,18 @@
  * Roles the configuration lacks are reported as missing (Ble.Has) instead of failing to
  * link. See docs/BLE.md.
  *
+ * Zephyr 4.1 .. 4.5 (CI: nRF52840 DK on 4.1, nRF54LM20 DK / XIAO nRF54LM20A on 4.5.0): 4.2
+ * replaced bt_hci_cmd_create() (gone in 4.4) and struct _bt_gatt_ccc, 4.3 the fixed passkey
+ * (CONFIG_BT_APP_PASSKEY, overlay-ble-passkey.conf; CONFIG_BT_FIXED_PASSKEY is gone in 4.5)
+ * and 4.4 the 1.25 ms connection interval field; both sides of each change are handled below.
+ *
  * Threads: the front end calls these functions on the VM thread; the Bluetooth host calls
  * back on its RX thread / the system work queue. Everything shared goes through
  * mcs_ble_on_*() (a spinlock guards the front end's queue). Connection handles given to
  * the front end are bt_conn_index() + 1.
  */
 #include <zephyr/kernel.h>
+#include <zephyr/version.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
@@ -167,11 +173,16 @@ static int z_opt_set(void* ctx, int opt, int32_t v) {
     case MCS_BLE_OPT_MITM: g_opt[opt] = v != 0; return 0;
     case MCS_BLE_OPT_PASSKEY:
         if (v > 999999) return MCS_HAL_EINVAL;
+#if defined(CONFIG_BT_APP_PASSKEY)
+        g_opt[opt] = v < 0 ? -1 : v;
+        if (g_on) apply_auth();                 /* app_passkey only while a key is set */
+        return 0;
+#elif defined(CONFIG_BT_FIXED_PASSKEY)
         g_opt[opt] = v;
-#if defined(CONFIG_BT_FIXED_PASSKEY)
         return st(bt_passkey_set(v >= 0 ? (unsigned int)v : BT_PASSKEY_INVALID));
 #else
-        return v >= 0 ? MCS_HAL_ENOTSUP : 0;    /* needs CONFIG_BT_FIXED_PASSKEY */
+        g_opt[opt] = v;
+        return v >= 0 ? MCS_HAL_ENOTSUP : 0;    /* needs CONFIG_BT_APP_PASSKEY / CONFIG_BT_FIXED_PASSKEY */
 #endif
     case MCS_BLE_OPT_PHY: return MCS_HAL_ENOTSUP; /* No preferred-PHY operation implemented. */
     default: return MCS_HAL_ENOTSUP;
@@ -246,7 +257,11 @@ static int z_scan_stop(void* ctx) {
 #define Z_ATTRS (MCS_BLE_MAX_SERVICES + MCS_BLE_MAX_ATTRS * 3)
 static struct bt_gatt_attr z_attr[Z_ATTRS];
 static struct bt_gatt_chrc z_chrc[MCS_BLE_MAX_ATTRS];
+#if ZEPHYR_VERSION_CODE >= ZEPHYR_VERSION(4, 2, 0)
+static struct bt_gatt_ccc_managed_user_data z_ccc[MCS_BLE_MAX_ATTRS];
+#else
 static struct _bt_gatt_ccc z_ccc[MCS_BLE_MAX_ATTRS];
+#endif
 static z_uuid_t z_uuid[MCS_BLE_MAX_SERVICES + MCS_BLE_MAX_ATTRS * 2];
 static struct bt_gatt_service z_svc[MCS_BLE_MAX_SERVICES];
 static struct bt_gatt_attr* z_val[MCS_BLE_MAX_ATTRS];   /* by front-end id */
@@ -445,7 +460,12 @@ static int z_conn_info(void* ctx, int conn, mcs_ble_conn_info_t* o) {
     o->authenticated = info.security.level >= BT_SECURITY_L3;
     o->bonded = is_bonded(info.le.dst);
     o->mtu = bt_gatt_get_mtu(c);
-    o->interval = info.le.interval; o->latency = info.le.latency; o->timeout = info.le.timeout;
+#if ZEPHYR_VERSION_CODE >= ZEPHYR_VERSION(4, 4, 0)
+    o->interval = (uint16_t)(info.le.interval_us / 1250u);   /* 1.25 ms units, like le_param_updated */
+#else
+    o->interval = info.le.interval;
+#endif
+    o->latency = info.le.latency; o->timeout = info.le.timeout;
     return 0;
 }
 static int z_conn_rssi(void* ctx, int conn) {
@@ -453,7 +473,11 @@ static int z_conn_rssi(void* ctx, int conn) {
     struct bt_conn* c = conn_of(conn);
     uint16_t h;
     if (!c || bt_hci_get_conn_handle(c, &h) != 0) return MCS_HAL_ENODEV;
+#if ZEPHYR_VERSION_CODE >= ZEPHYR_VERSION(4, 2, 0)
+    struct net_buf* buf = bt_hci_cmd_alloc(K_MSEC(1000));     /* the opcode goes to send_sync */
+#else
     struct net_buf* buf = bt_hci_cmd_create(BT_HCI_OP_READ_RSSI, sizeof(struct bt_hci_cp_read_rssi));
+#endif
     if (!buf) return MCS_HAL_EBUSY;
     struct bt_hci_cp_read_rssi* cp = net_buf_add(buf, sizeof *cp);
     cp->handle = sys_cpu_to_le16(h);
@@ -615,14 +639,31 @@ static const struct bt_conn_auth_cb g_auth[5] = {
     [MCS_BLE_IO_NONE] = { .cancel = a_cancel, .pairing_confirm = a_pairing },
     [MCS_BLE_IO_KEYBOARD_DISPLAY] = { .passkey_display = a_display, .passkey_entry = a_entry, .passkey_confirm = a_confirm, .cancel = a_cancel, .pairing_confirm = a_pairing },
 };
+#if defined(CONFIG_BT_APP_PASSKEY)
+/* Ble.Passkey on Zephyr 4.3+: the host asks for the key of a Passkey Entry pairing. A callback
+ * makes the device count as having a display, so it is installed only while a key is set -
+ * without one the pairing method stays the one the IO capability gives. */
+static uint32_t a_app_passkey(struct bt_conn* c) {
+    (void)c;
+    return g_opt[MCS_BLE_OPT_PASSKEY] >= 0 ? (uint32_t)g_opt[MCS_BLE_OPT_PASSKEY] : BT_PASSKEY_RAND;
+}
+#endif
 static void p_complete(struct bt_conn* c, bool bonded) { (void)bonded; mcs_ble_on_event(MCS_BLE_EV_PAIRING_DONE, connh(c), 0); }
 static void p_failed(struct bt_conn* c, enum bt_security_err reason) { mcs_ble_on_event(MCS_BLE_EV_PAIRING_DONE, connh(c), reason ? reason : 1); }
 static struct bt_conn_auth_info_cb g_auth_info = { .pairing_complete = p_complete, .pairing_failed = p_failed };
+static struct bt_conn_auth_cb g_auth_cur;          /* the registered copy (the host keeps the pointer) */
 static void apply_auth(void) {
     static bool info;
     if (!info) { info = true; bt_conn_auth_info_cb_register(&g_auth_info); }
     bt_conn_auth_cb_register(NULL);
-    bt_conn_auth_cb_register(&g_auth[g_opt[MCS_BLE_OPT_IO_CAP]]);
+    g_auth_cur = g_auth[g_opt[MCS_BLE_OPT_IO_CAP]];
+#if defined(CONFIG_BT_APP_PASSKEY)
+    if (g_opt[MCS_BLE_OPT_PASSKEY] >= 0) {
+        g_auth_cur.app_passkey = a_app_passkey;
+        if (!g_auth_cur.pairing_confirm) g_auth_cur.pairing_confirm = a_pairing;
+    }
+#endif
+    bt_conn_auth_cb_register(&g_auth_cur);
     bt_set_bondable(g_opt[MCS_BLE_OPT_BONDING] != 0);
 }
 static int z_pair(void* ctx, int conn) {
@@ -671,7 +712,7 @@ static mcs_ble_t g_ble = {
 #endif
 #if defined(CONFIG_BT_SMP)
         | (MCS_BLE_OPTIONS_SECURITY & ~(MCS_BLE_OPTION(MCS_BLE_OPT_PASSKEY) | MCS_BLE_OPTION(MCS_BLE_OPT_SC)))
-#if defined(CONFIG_BT_FIXED_PASSKEY)
+#if defined(CONFIG_BT_FIXED_PASSKEY) || defined(CONFIG_BT_APP_PASSKEY)
         | MCS_BLE_OPTION(MCS_BLE_OPT_PASSKEY)
 #endif
 #endif

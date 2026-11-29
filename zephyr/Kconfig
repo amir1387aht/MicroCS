@@ -25,6 +25,7 @@ config MICROCS_PORT
 	imply HWINFO
 	imply REBOOT
 	imply CAN_ACCEPT_RTR if CAN
+	imply THREAD_STACK_INFO
 
 config MICROCS_USER_CONFIG_FILE
 	string "Project config header (mcs_user_config.h)"
@@ -244,5 +245,14 @@ config MICROCS_LVGL_CLEANUP_ON_CLOSE
 	bool "Delete the objects, timers and animations a script made when it ends"
 	depends on MICROCS_LVGL
 	default y
+
+config MICROCS_LVGL_ASYNC
+	bool "Run the LVGL application on its own thread"
+	depends on MICROCS_LVGL && MICROCS_THREADS && MICROCS_LVGL_AUTO_HANDLER
+	default y
+	help
+	  boot.cs / main.cs, Studio's Run, LVGL callbacks and their jobs run on their
+	  own thread, which also runs lv_timer_handler(); the shell stays free for
+	  Studio. No other thread may run lv_timer_handler().
 
 endif

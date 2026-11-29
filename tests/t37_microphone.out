@@ -1,0 +1,9 @@
+api 7 mic=True count=1
+mono 100,3161,5757,7491,8100,7491,5757,3161
+level 5656
+bytes 4 100 0
+closed: IOException
+stereo 100,-50,3161,-1580,5757,-2878
+rate rejected
+channels rejected
+mic 1 rejected
