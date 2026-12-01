@@ -457,7 +457,7 @@
  *   MCS_LVGL_CLEANUP_ON_CLOSE 1: closing the VM deletes the objects, timers and animations
  *                          the scripts created and reloads the screen that was active
  *   MCS_LVGL_ASYNC         1: the runtime runs the GUI application on its own task (below,
- *                          after the thread options; default with threads + AUTO_HANDLER)
+ *                          after the thread options; default with threads + AUTO_HANDLER) */
 #ifndef MCS_ENABLE_LVGL
 #define MCS_ENABLE_LVGL 0
 #endif
