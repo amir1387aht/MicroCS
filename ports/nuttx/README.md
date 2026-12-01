@@ -49,6 +49,8 @@ Files come from the NuttX VFS: LittleFS, FAT, SmartFS, ROMFS, hostfs on the simu
 | profile | full | `embedded`, `mcu`, `lowram`, `min` = `MCS_PROFILE_*` ([docs/CONFIGURATION.md](../../docs/CONFIGURATION.md)) |
 | `INTERPRETERS_MICROCS_USER_CONFIG_FILE` | – | path of a `mcs_user_config.h` that sets any `MCS_*` option |
 | `INTERPRETERS_MICROCS_THREADS` | off | C# threads on pthreads (needs `!DISABLE_PTHREAD`) |
+| `INTERPRETERS_MICROCS_THREAD_STACKSIZE` | 0 (= 12288) | stack of a C# thread; it compiles its script on it |
+| `INTERPRETERS_MICROCS_THREAD_HEAP` | 0 (= 32 KB, 64 KB on 64-bit) | C# heap of each running thread |
 | `INTERPRETERS_MICROCS_GPIO` | off | 🧪 Enable native GPIO character devices (needs `DEV_GPIO`) |
 
 Requirements: floating point and `long long` printf support (selected automatically) and a **full
@@ -65,6 +67,22 @@ APIs are disabled by default on NuttX and native networking has not been validat
 For a simulator build with `CONFIG_DISABLE_PTHREAD=y`, NuttX 12.11.0 also needed parent/child
 scheduling, NSH pipelines and `ostest` disabled to avoid unrelated NuttX build errors. In this
 configuration the nested-callback native stack guard below is unavailable.
+
+### Running `mcs` again (flat and protected builds)
+
+A built-in app's global variables are initialized once at power-up and are shared by every
+run, and nothing a run allocated is freed when it ends (NuttX documentation: *Linux Processes vs
+NuttX Tasks*). `mcs` therefore resets its globals at start, frees the VM, scheduler, HAL and
+threads on every exit path (also after a missing file or a compile error), and adopts a fresh
+thread registry in each run - threads still running when a run ends are killed by NuttX, possibly
+while holding a lock. Only one `mcs` runs at a time; a second one says so and exits. With
+`CONFIG_BUILD_KERNEL` every run is a process with its own globals and none of this applies.
+
+`Ctrl-C` reaches a running script as `SIGINT` only when the console has `CONFIG_TTY_SIGINT=y`.
+
+The C# `File` API is rooted at the working directory of `mcs` - `/` in a fresh NSH, which also
+contains `/dev` and `/proc`. Pass `--fs <mount point>` (for example `--fs /data`) to keep scripts
+and Studio to the data partition.
 
 ### Native GPIO (experimental)
 
@@ -83,8 +101,15 @@ scripts. Increase `INTERPRETERS_MICROCS_STACKSIZE` and measure on the target. Wh
 stack bounds are available, a best-effort guard checks stack space on nested interpreter callbacks
 and raises `StackOverflowException` before the configured reserve is exhausted. Set
 `MCS_NUTTX_STACK_RESERVE` in the user config (default 16384 bytes, capped at half the reported
-stack size; 0 disables it). The guard can limit recursion earlier on small stacks; it does not cover
-compiler recursion or all native calls, and cannot protect a task if stack bounds are unavailable.
+stack size; 0 disables it). The guard can limit recursion earlier on small stacks; it cannot protect
+a task if stack bounds are unavailable.
+
+The compiler is guarded too: the parser, the code generator and constant folding check the same
+stack bounds at every nesting level, and source nested deeper than `MCS_COMPILE_MAX_DEPTH` (512
+statement / expression levels; operator and member chains up to twice that) is the compile error
+`code is nested too deeply` on every platform. Most NuttX boards have no hardware stack guard,
+so before this a deeply nested script (or a very long `a + b + ...` chain) overflowed the task
+stack silently.
 
 On the 12.11.0 simulator, the focused nested-callback regression catches the exception and continues
 with the default configuration. Previously, `tests/t26_robustness.cs` crashed with the 16 KB
@@ -105,8 +130,15 @@ for a board.
   `MCS_THREAD_PRIORITY` is therefore -1 on NuttX (workers run one level below the creator); with
   `CONFIG_RR_INTERVAL > 0` they use `SCHED_RR` at the creator's priority. Override with
   `MCS_THREAD_PRIORITY` in the user config.
+* A busy script - on the `mcs` task or a C# thread - blocks for one tick every 50 ms
+  (`MCS_THREAD_REST_MS`, `MCS_MAIN_REST_MS`; 0 = never). Under SCHED_FIFO it otherwise starved every
+  lower-priority task (the low-priority work queue, networking, other apps) until it ended.
+* Thread semaphores are signalling semaphores: with `CONFIG_PRIORITY_INHERITANCE` they are switched
+  to `SEM_PRIO_NONE`, as NuttX requires for that use.
 * The HAL event queue lock is NuttX's `enter_critical_section()` (nested up to 8 deep), so it may be
-  used from interrupt handlers as well.
+  used from interrupt handlers as well. Protected and kernel builds run `mcs` unprivileged, where
+  that call (and `up_cpu_index()`) belongs to the kernel: there the lock is a pthread mutex and the
+  CPU index comes from `sched_getcpu()`.
 
 ## Test it on the simulator
 

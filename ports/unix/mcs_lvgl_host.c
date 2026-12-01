@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static int g_w, g_h;
 static uint32_t* g_fb;                 /* 0xRRGGBB per pixel */
@@ -52,6 +53,18 @@ static void read_cb(lv_indev_drv_t* i, lv_indev_data_t* d) { (void)i; d->point.x
 
 static void step(uint32_t ms) {
     while (ms) { uint32_t s = ms > 5 ? 5 : ms; lv_tick_inc(s); lv_timer_handler(); ms -= s; }
+}
+/* the application task's LVGL service: advance the tick by the time that really passed
+ * (a fixed step per call made animations and timers run at the speed of the poll rate) */
+void mcs_lvgl_host_poll(mcs_vm_t* vm) {
+    static uint64_t last;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+    if (!last) last = now;
+    uint64_t el = now - last;
+    if (el) { lv_tick_inc((uint32_t)(el > 1000u ? 1000u : el)); last = now; }
+    mcs_lvgl_poll(vm);
 }
 static mcs_value_t h_run(mcs_vm_t* vm, mcs_value_t self, int argc, mcs_value_t* argv) {
     (void)self; (void)argc; mcs_int_t ms = mcs_to_int(vm, argv[0]); if (ms > 0) step((uint32_t)ms);
@@ -114,6 +127,9 @@ int mcs_lvgl_host_init(mcs_vm_t* vm, int w, int h) {
 #endif
         inited = 1;
     }
+    /* Initialize the display separately from the VM when the GUI application
+     * will be owned by a background task. */
+    if (!vm) return 0;
     mcs_register_function(vm, "lvgl_host_run", h_run, 1);
     mcs_register_function(vm, "lvgl_host_pixel", h_pixel, 2);
     mcs_register_function(vm, "lvgl_host_touch", h_touch, 3);

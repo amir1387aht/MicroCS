@@ -72,6 +72,7 @@ MAP = {
     "pwm_fns": ("Hardware (modules/hal)", "PWM", "static", "duty for `Set` is 0.0–1.0"),
     "timer_fns": ("Hardware (modules/hal)", "Timer", "static", "periods in microseconds"),
     "i2s_fns": ("Hardware (modules/hal)", "I2S", "static", "consts `Tx Rx Duplex`"),
+    "mic_fns": ("Hardware (modules/hal)", "Microphone", "static", "PDM microphones, 16-bit PCM; `Hal.Has(\"Microphone\")`"),
     "qspi_fns": ("Hardware (modules/hal)", "QSPI", "static", "address `-1` = no address phase"),
     "can_members": ("Hardware (modules/hal)", "CanConfig", "instance", "native CAN settings; [CAN](CAN.md)"),
     "can_fns": ("Hardware (modules/hal)", "CAN", "static", "classic CAN / MCP2515; [setup and support](CAN.md)"),

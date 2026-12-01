@@ -31,7 +31,10 @@ int mcs_posixfs_init(mcs_posixfs_t* fs, const char* dir) {
 }
 
 static int host_path(mcs_posixfs_t* fs, const char* path, char* out, size_t cap) {
-    int n = snprintf(out, cap, "%s%s", fs->root, strcmp(path, "/") ? path : "");
+    /* root "/" (NuttX: `mcs` started in NSH's default working directory): "/main.cs", not
+     * "//main.cs" - not every VFS treats a doubled separator as one */
+    const char* root = strcmp(fs->root, "/") ? fs->root : "";
+    int n = snprintf(out, cap, "%s%s", root, strcmp(path, "/") ? path : (*root ? "" : "/"));
     return n < 0 || (size_t)n >= cap ? MCS_VFS_ENAMETOOLONG : MCS_VFS_OK;
 }
 
@@ -46,6 +49,9 @@ static int map_errno(int e) {
     case ENOTEMPTY: return MCS_VFS_ENOTEMPTY;
     case ENOMEM: return MCS_VFS_ENOMEM;
     case ENAMETOOLONG: return MCS_VFS_ENAMETOOLONG;
+#ifdef EBUSY
+    case EBUSY: return MCS_VFS_EBUSY;   /* esp_littlefs: "Has open FD" */
+#endif
     default: return MCS_VFS_EIO;
     }
 }
@@ -191,7 +197,7 @@ static int p_list(void* ctx, const char* path, mcs_vfs_list_cb cb, void* ud) {
         if (count > 1) qsort(names, count, sizeof names[0], name_cmp);
         for (size_t i = 0; i < count; i++) {
             char full[600];
-            snprintf(full, sizeof full, "%s/%s", hp, names[i]);
+            snprintf(full, sizeof full, "%s%s%s", hp, strcmp(hp, "/") ? "/" : "", names[i]);
             struct stat st;
             mcs_vfs_stat_t vs = { 0, false };
             if (!stat(full, &st)) { vs.is_dir = S_ISDIR(st.st_mode); vs.size = vs.is_dir ? 0 : ((uint64_t)st.st_size > UINT32_MAX ? UINT32_MAX : (uint32_t)st.st_size); }

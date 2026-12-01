@@ -272,6 +272,20 @@ jobs:
         run: make -j4 lvgl-test LVGL_VERSION=${{ matrix.lvgl }}
       - name: Studio LVGL templates (33-lvgl) run on the in-memory display
         run: make -j4 mcs-lvgl LVGL_VERSION=${{ matrix.lvgl }} && node tests/studio/test_templates.js build/mcs_lvgl --only=lvgl
+      - name: LVGL VM cleanup
+        run: make lvgl-cleanup-test LVGL_VERSION=${{ matrix.lvgl }}
+      - name: LVGL wrapper generator (locks, kept image sources)
+        run: make lvgl-gen-test
+      - name: LVGL application task (async runtime, replace, stop, file release)
+        run: make lvgl-async-runtime-test LVGL_VERSION=${{ matrix.lvgl }}
+      - name: LVGL callbacks from a foreign task are refused
+        run: make lvgl-thread-guard-test LVGL_VERSION=${{ matrix.lvgl }}
+      - name: Install Playwright for Studio LVGL regression
+        run: npm install --no-save --no-package-lock playwright-core@1
+      - name: Delete files while an LVGL example is running
+        run: CHROME=$(command -v google-chrome || command -v chromium) node tests/studio/test_lvgl_file_actions.js build/mcs_lvgl
+      - name: Studio with the LVGL application task (files, Run replaces, Stop) on a threaded build
+        run: make -j4 mcs-lvgl LVGL_VERSION=${{ matrix.lvgl }} OS=posix && CHROME=$(command -v google-chrome || command -v chromium) node tests/studio/test_lvgl_delete_without_stop.js build/mcs_lvgl
       - name: Studio LVGL IntelliSense data
         run: node tests/studio/test_lvgl.js
 
@@ -531,7 +545,7 @@ jobs:
           - { name: nRF52840 DK threads, board: nrf52840dk/nrf52840, args: "-DEXTRA_CONF_FILE=overlay-threads.conf" }
           - { name: Raspberry Pi Pico, board: rpi_pico }
           - { name: STM32 Nucleo-F429ZI, board: nucleo_f429zi }
-          - { name: nRF52840 DK BLE, board: nrf52840dk/nrf52840, args: "-DEXTRA_CONF_FILE=overlay-ble.conf" }
+          - { name: nRF52840 DK BLE, board: nrf52840dk/nrf52840, args: "'-DEXTRA_CONF_FILE=overlay-ble.conf;overlay-ble-fixed-passkey.conf'" }
           - { name: nRF52840 DK u8g2, board: nrf52840dk/nrf52840, args: "-DCONFIG_MICROCS_U8G2=y -DCONFIG_MICROCS_U8G2_DOWNLOAD=y" }
     steps:
       - uses: actions/checkout@v4
@@ -559,6 +573,78 @@ jobs:
       - name: Smoke test on native_sim (REPL, Studio protocol, LittleFS, jobs)
         if: ${{ startsWith(matrix.board, 'native') }}
         run: python3 microcs/tests/zephyr/smoke.py build/zephyr/zephyr.exe ${{ matrix.fs || 'littlefs' }} ${{ matrix.threads }}
+
+  zephyr-nrf54:
+    name: Zephyr 4.5 · ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: nRF54LM20 DK, board: nrf54lm20dk/nrf54lm20a/cpuapp }
+          - { name: nRF54LM20 DK threads, board: nrf54lm20dk/nrf54lm20a/cpuapp, args: "-DEXTRA_CONF_FILE=overlay-threads.conf" }
+          - { name: nRF54LM20 DK BLE, board: nrf54lm20dk/nrf54lm20a/cpuapp, args: "'-DEXTRA_CONF_FILE=overlay-ble.conf;overlay-ble-passkey.conf'" }
+          - { name: nRF54LM20 DK BLE without a passkey API, board: nrf54lm20dk/nrf54lm20a/cpuapp, args: "-DEXTRA_CONF_FILE=overlay-ble.conf" }
+          - { name: nRF54LM20 DK PDM microphone, board: nrf54lm20dk/nrf54lm20a/cpuapp, args: "-DEXTRA_DTC_OVERLAY_FILE=nrf54lm20dk-pdm.overlay -DEXTRA_CONF_FILE=overlay-microphone.conf", mic: true }
+          - { name: XIAO nRF54LM20A (microphone), board: xiao_nrf54lm20a/nrf54lm20a/cpuapp, mic: true }
+          - { name: XIAO nRF54LM20A BLE + threads, board: xiao_nrf54lm20a/nrf54lm20a/cpuapp, args: "'-DEXTRA_CONF_FILE=overlay-threads.conf;overlay-ble.conf;overlay-ble-passkey.conf'" }
+          - { name: nRF54LM20 DK release (MCUboot + BLE + threads), board: nrf54lm20dk/nrf54lm20a/cpuapp, release: nrf54lm20dk }
+          - { name: XIAO nRF54LM20A release (SWD image, BLE + threads + microphone), board: xiao_nrf54lm20a/nrf54lm20a/cpuapp, release: xiao_nrf54lm20a }
+          - { name: XIAO nRF54LM20A V2 release (MCUboot over USB + USB console), board: xiao_nrf54lm20a/nrf54lm20a/cpuapp, release: xiao_nrf54lm20a_v2 }
+          - { name: nRF54LM20 DK USB console, board: nrf54lm20dk/nrf54lm20a/cpuapp, args: "-DEXTRA_CONF_FILE=overlay-usbd.conf -DEXTRA_DTC_OVERLAY_FILE=usb.overlay" }
+          - { name: nRF54LM20 DK poweroff, board: nrf54lm20dk/nrf54lm20a/cpuapp, args: "-DEXTRA_CONF_FILE=overlay-poweroff.conf" }
+          - { name: nRF54LM20 DK TDM, board: nrf54lm20dk/nrf54lm20a/cpuapp, args: "-DEXTRA_DTC_OVERLAY_FILE=nrf54lm20dk-tdm.overlay -DCONFIG_I2S=y" }
+          - { name: nRF54LM20 DK TinyFS, board: nrf54lm20dk/nrf54lm20a/cpuapp, args: "-DEXTRA_CONF_FILE=overlay-tinyfs.conf" }
+          - { name: nRF54LM20 DK nRF54LM20B, board: nrf54lm20dk/nrf54lm20b/cpuapp }
+          - { name: native_sim on 4.5 (run), board: native_sim/native/64 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: microcs
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: nRF54LM20 DK / XIAO board files (pins, RRAM layout) and the microphone backend
+        if: ${{ !startsWith(matrix.board, 'native') }}
+        run: |
+          python3 microcs/tests/zephyr/test_nrf54_board.py
+          python3 microcs/tests/zephyr/test_microphone.py
+          python3 microcs/tests/zephyr/test_nrf54_release.py
+      - name: West workspace (Zephyr v4.5.0 + MCUboot, ports/zephyr/west-nrf54.yml)
+        run: |
+          pip install -q west ninja cmake
+          west init -l microcs --mf ports/zephyr/west-nrf54.yml
+          west update --narrow -o=--depth=1
+          pip install -q -r zephyr/scripts/requirements-base.txt -r bootloader/mcuboot/scripts/requirements.txt
+      - name: Zephyr SDK (version from zephyr/SDK_VERSION, ARM toolchain)
+        if: ${{ !startsWith(matrix.board, 'native') }}
+        run: west sdk install -t arm-zephyr-eabi -b $HOME --personal-access-token ${{ github.token }}
+      - name: west build ports/zephyr/example
+        if: ${{ !matrix.release }}
+        env:
+          ZEPHYR_TOOLCHAIN_VARIANT: ${{ startsWith(matrix.board, 'native') && 'host' || 'zephyr' }}
+        run: west build -b ${{ matrix.board }} -d build microcs/ports/zephyr/example -- ${{ matrix.args }}
+      - name: Release firmware (tools/build_nrf54_firmware.sh, as the Release workflow builds it)
+        if: ${{ matrix.release }}
+        run: |
+          sh microcs/tools/build_nrf54_firmware.sh --target ${{ matrix.release }} build/release out
+          ls -l out
+      - name: Microphone backend built in (Hal.Has("Microphone") on the board)
+        if: ${{ matrix.mic }}
+        run: |
+          grep -q '^CONFIG_AUDIO_DMIC=y' build/zephyr/.config
+          grep -q 'nordic,nrf-pdm' build/zephyr/zephyr.dts
+          # the C# class name is only in the image when the HAL has a microphone backend
+          grep -aq 'Microphone.Open' build/zephyr/zephyr.bin
+      - name: Image fits mcs_code_partition, files at 0x100000
+        if: ${{ (startsWith(matrix.board, 'nrf54') || startsWith(matrix.board, 'xiao_nrf54')) && !matrix.release }}
+        run: |
+          grep -q '^CONFIG_USE_DT_CODE_PARTITION=y' build/zephyr/.config
+          grep -q '^CONFIG_FLASH_LOAD_SIZE=0x100000' build/zephyr/.config
+          grep -q 'storage_partition: partition@100000' build/zephyr/zephyr.dts
+      - name: Smoke test on native_sim (REPL, Studio protocol, LittleFS, jobs)
+        if: ${{ startsWith(matrix.board, 'native') }}
+        run: python3 microcs/tests/zephyr/smoke.py build/zephyr/zephyr.exe littlefs
 
   arduino:
     name: Arduino · ${{ matrix.name }}

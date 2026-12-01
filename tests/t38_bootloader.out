@@ -1,0 +1,2 @@
+bootloader=False reset=True
+Hal.Bootloader: not supported

@@ -1,7 +1,8 @@
 /*
- * MicroCS port for Zephyr RTOS (3.4 or newer): every board Zephyr supports -
- * Nordic nRF52/nRF53/nRF54, NXP i.MX RT / Kinetis / LPC, STM32, SAM, RP2040,
- * ESP32, Renesas, Silicon Labs ... - through Zephyr's portable driver APIs.
+ * MicroCS port for Zephyr RTOS (3.6 or newer; nRF54L boards need 4.2+ - XIAO nRF54LM20A 4.5+ - tested on 4.5):
+ * every board Zephyr supports - Nordic nRF52/nRF53/nRF54L, NXP i.MX RT / Kinetis / LPC,
+ * STM32, SAM, RP2040, ESP32, Renesas, Silicon Labs ... - through Zephyr's portable
+ * driver APIs.
  *
  * Add MicroCS as a Zephyr module (west.yml or ZEPHYR_EXTRA_MODULES), set
  * CONFIG_MICROCS=y, then
@@ -12,23 +13,34 @@
  *
  * Devices are found in the devicetree:
  *   GPIO   every `gpio0`, `gpio1` ... or `gpioa`, `gpiob` ... node label.
- *          C# pin = port * 32 + pin; names: "P0.13" (nRF), "PA5" (STM32), "13"
+ *          C# pin = port * 32 + pin; names: "P0.13" (nRF), "PA5" (STM32), "13", and
+ *          "LED0".."LED3" ("LED") and "SW0".."SW3" ("BUTTON0".."BUTTON3") from the
+ *          led0..led3 / sw0..sw3 aliases
  *   UART   aliases mcs-uart0 .. mcs-uart3 (UART 0 defaults to zephyr,console)
- *   I2C    aliases mcs-i2c0 .. mcs-i2c1   (fallback: node labels i2c0, i2c1)
- *   SPI    aliases mcs-spi0 .. mcs-spi1   (fallback: spi1, spi2)
+ *   I2C    aliases mcs-i2c0 .. mcs-i2c1   (fallback: the first enabled of i2c0, i2c20..i2c24,
+ *          i2c30; i2c1)
+ *   SPI    aliases mcs-spi0 .. mcs-spi1   (fallback: the first enabled of spi1, spi00,
+ *          spi20..spi24, spi30; spi2)
  *   ADC    `io-channels` of the /zephyr,user node: ADC.Read(n) = n-th entry
  *   PWM    `pwms` of the /zephyr,user node:        PWM.Set(n, ...) = n-th entry
  *   DAC    alias mcs-dac
  *   CAN    aliases mcs-can0 / mcs-can1 (fallback: chosen zephyr,canbus)
- *   I2S    aliases mcs-i2s0 / mcs-i2s1 (fallback: node label i2s0)
+ *   I2S    aliases mcs-i2s0 / mcs-i2s1 (fallback: node label i2s0, then the nRF54L `tdm`)
+ *   Microphone  PDM / DMIC: alias mcs-mic0 (fallback: dmic0, dmic20, node labels pdm20 /
+ *          pdm0) and mcs-mic1, with CONFIG_AUDIO_DMIC=y (overlay-microphone.conf)
  *   Watchdog alias watchdog0 (fallback: wdt0, wdt, iwdg)    RTC  alias rtc (else a software clock)
  *
  * Files: LittleFS on the `storage_partition` flash partition (mcs_zephyr_fs_mount)
  * or any filesystem Zephyr has mounted - FAT on an SD card ("/SD:"), fstab ... -
  * through mcs_zephyr_fs_ops (needs CONFIG_FILE_SYSTEM=y).
  *
+ * Power on Nordic SoCs (nRF52/53/54L): Power.LightSleep = System ON idle, timer or GPIO
+ * edge wake. With CONFIG_POWEROFF=y also Power.DeepSleep = System OFF, GPIO level wake
+ * (plus GRTC timer wake on nRF54L), and Power.Shutdown = System OFF, reset only. Other
+ * SoCs: Power.Shutdown = sys_poweroff() with CONFIG_POWEROFF=y.
+ *
  * Port options (MCS_ZEPHYR_UART_RXBUF, _TIMERS, _DAC_BITS, _I2S_BLOCK(S),
- * _FS_FILES, _FS_MOUNT) and every MCS_* option: mcs_user_config.h in the
+ * _FS_FILES, _FS_MOUNT, _STACK_RESERVE) and every MCS_* option: mcs_user_config.h in the
  * application folder (template: config/mcs_user_config.h), or -D.
  */
 #ifndef MCS_PORT_ZEPHYR_H
@@ -37,6 +49,18 @@
 #include "mcs_hal.h"
 #include "mcs_shell.h"
 #include "mcs_vfs.h"
+#include <zephyr/storage/flash_map.h>
+
+/* Flash partitions by label on every Zephyr release: 4.4 renamed FIXED_PARTITION_* to
+ * PARTITION_* (the old names are deprecated there) when it added "zephyr,mapped-partition"
+ * nodes, which the nRF54L boards use. */
+#if defined(PARTITION_EXISTS) && defined(PARTITION_ID)
+#define MCS_Z_PARTITION_EXISTS(label) PARTITION_EXISTS(label)
+#define MCS_Z_PARTITION_ID(label) PARTITION_ID(label)
+#else
+#define MCS_Z_PARTITION_EXISTS(label) FIXED_PARTITION_EXISTS(label)
+#define MCS_Z_PARTITION_ID(label) FIXED_PARTITION_ID(label)
+#endif
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -46,6 +70,9 @@ typedef struct {
 } mcs_zephyr_cfg_t;
 
 void mcs_zephyr_hal_init(mcs_hal_t* hal, const mcs_zephyr_cfg_t* cfg);
+/* true when the calling thread's stack is within MCS_ZEPHYR_STACK_RESERVE of its end
+ * (CONFIG_THREAD_STACK_INFO; the VM calls it through MCS_NATIVE_STACK_HOOK) */
+bool mcs_port_native_stack_low(void);
 
 /* Console on the zephyr,console UART (interrupt-driven when CONFIG_UART_INTERRUPT_DRIVEN=y). */
 mcs_transport_t mcs_zephyr_console(void);

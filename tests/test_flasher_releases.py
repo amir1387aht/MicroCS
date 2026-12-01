@@ -18,8 +18,18 @@ class CatalogTest(unittest.TestCase):
     def test_exact_names(self):
         boards = json.loads((ROOT / 'tools/flasher/boards.json').read_text())
         names = sync.expected_assets('v1.19.0', boards)
-        self.assertEqual(len(names), 22)
+        self.assertEqual(len(names), 26)
         self.assertEqual(names['microcs-1.19.0-esp32c61.bin'], 'esp32c61')
+        self.assertEqual(names['microcs-1.19.0-nrf54lm20dk.bin'], 'nrf54lm20dk')
+        # the first-install .hex is a release file, not a Web Flasher image
+        self.assertNotIn('microcs-1.19.0-nrf54lm20dk.hex', names)
+        # XIAO nRF54LM20A: V1 raw image over SWD; V2 signed update + the SWD first-install image
+        self.assertEqual(names['microcs-1.19.0-xiao_nrf54lm20a.bin'], 'xiao_nrf54lm20a')
+        self.assertEqual(names['microcs-1.19.0-xiao_nrf54lm20a_v2.bin'], 'xiao_nrf54lm20a_v2')
+        self.assertEqual(names['microcs-1.19.0-xiao_nrf54lm20a_v2-full.bin'], 'xiao_nrf54lm20a_v2')
+        self.assertEqual(sync.asset_variants('v1.19.0', boards),
+                         {'microcs-1.19.0-xiao_nrf54lm20a_v2-full.bin': ('xiao_nrf54lm20a_v2', 'full')})
+        self.assertNotIn('microcs-1.19.0-xiao_nrf54lm20a_v2.hex', names)
         for tag in ['../../evil', 'v1.0/evil', 'latest']:
             with self.assertRaises(ValueError): sync.expected_assets(tag, boards)
 
@@ -28,8 +38,23 @@ class CatalogTest(unittest.TestCase):
         esp = set(re.findall(r'target: (esp32[a-z0-9]*)', workflow))
         pico = set(re.findall(r'board: (pico2?_?w?|waveshare_rp2040_zero)[, }]', workflow))
         stm = set(re.search(r'board: \[(nucleo_[^\]]+)\]', workflow).group(1).split(', '))
+        nrf = set(re.search(r'target: \[(nrf54[^\]]+)\]', workflow).group(1).split(', '))
         boards = json.loads((ROOT / 'tools/flasher/boards.json').read_text())
-        self.assertEqual(esp | pico | stm, {b['id'] for b in boards})
+        self.assertEqual(esp | pico | stm | nrf, {b['id'] for b in boards})
+
+    def test_variant_asset_is_mirrored_with_its_variant(self):
+        tag, data = 'v1.19.0', b'mcuboot+microcs'
+        names = ['microcs-1.19.0-xiao_nrf54lm20a_v2.bin', 'microcs-1.19.0-xiao_nrf54lm20a_v2-full.bin']
+        release = dict(id=1, tag_name=tag, draft=False, prerelease=False,
+                       html_url=f'https://github.com/a/b/releases/tag/{tag}', published_at='2026-11-24T00:00:00Z',
+                       assets=[dict(name=n, size=len(data), digest='sha256:' + hashlib.sha256(data).hexdigest(),
+                                    browser_download_url=f'https://github.com/a/b/releases/download/{tag}/{n}') for n in names])
+        with tempfile.TemporaryDirectory() as d, patch.object(sync, 'api', return_value=release), \
+                patch.object(sync.urllib.request, 'urlopen', side_effect=lambda *a, **k: io.BytesIO(data)):
+            sync.sync(Path(d), 'a/b', limit=1)
+            assets = json.loads((Path(d) / 'firmware/catalog.json').read_text())['releases'][0]['assets']
+            self.assertEqual([(a['board'], a.get('variant')) for a in assets],
+                             [('xiao_nrf54lm20a_v2', None), ('xiao_nrf54lm20a_v2', 'full')])
 
     def test_empty_latest_fails_closed(self):
         latest = dict(tag_name='v1.19.0', id=1, assets=[], html_url='https://github.com/a/b/releases/tag/v1.19.0', published_at='2026-10-29')

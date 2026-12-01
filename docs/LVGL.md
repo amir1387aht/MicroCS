@@ -70,7 +70,20 @@ mcs_lvgl_open_lib(vm);               /* makes the lv_* names visible to scripts 
   loop calls the handler, or you set `MCS_LVGL_AUTO_HANDLER=1` and the runtime calls it while a script sleeps (`Thread.Sleep`,
   `Scheduler`). Scripts can also call `lv_timer_handler()` themselves in a loop, like `while (true) { lv_timer_handler(); Thread.Sleep(5); }`.
 * **With an RTOS GUI task** define `MCS_LVGL_LOCK()` / `MCS_LVGL_UNLOCK()` (for example `lvgl_port_lock(-1)` / `lvgl_port_unlock()`); every
-  LVGL call and every callback into a script is then wrapped.
+  LVGL call - the generated wrappers as well as the hand-written ones - is then wrapped. The lock must be **recursive** (callbacks call LVGL
+  again while `lv_timer_handler()` holds it); `esp_lvgl_port` and LVGL 9's `lv_lock()` are.
+* **Exactly one task runs `lv_timer_handler()`.** Either the scripts' task (`MCS_LVGL_AUTO_HANDLER=1`, a script loop, or the runtime's
+  application task below) **or** a firmware GUI task such as `esp_lvgl_port`'s - never both: two handlers corrupt LVGL's heap and
+  display state (hangs, a frozen or garbled screen, and a shell that stops answering - Studio's delete and upload "do not work"). With
+  threads the binding watches for it and prints `LVGL: lv_timer_handler() runs on two tasks ...`. With `esp_lvgl_port` and
+  `MCS_LVGL_AUTO_HANDLER=1`, call `lvgl_port_stop()` after the display is set up; keeping its task instead means `MCS_LVGL_AUTO_HANDLER=0`
+  and no `lv_timer_handler()` in scripts (a script's `lv_timer_handler()` is the binding's locked, non-reentrant service).
+* C# callbacks run on the task that owns the VM. With `MCS_LVGL_LOCK` defined (the shared GUI-task model) a firmware GUI task delivers
+  events to the runtime's VM as before. Without a lock it may do so only while the VM is idle (between commands); while a script runs,
+  and always for an application-task VM, a callback from another task is refused - it would execute the script on two tasks at once - and
+  reported once. The two-handler warning is only given without a lock. `MCS_LVGL_THREAD_GUARD=0` turns both checks off.
+* With `MCS_LVGL_AUTO_HANDLER=1` the runtime loop keeps servicing LVGL between commands and during `Console.ReadLine`, so a GUI script that
+  returns stays alive (it used to freeze until the next script slept).
 * `mcs_lvgl_open_lib` also registers the LVGL file system (see below) when the VM has a VFS.
 * Closing the VM (`mcs_free`) removes the callbacks, timers and animations that the scripts registered and, with
   `MCS_LVGL_CLEANUP_ON_CLOSE=1` (default), deletes the objects the scripts created, so a re-uploaded script starts on a clean screen.
@@ -216,7 +229,10 @@ Set these in `mcs_user_config.h` or with `-D` (documented in [CONFIGURATION](CON
 | `MCS_LVGL_FS_LETTER` | `'M'` | LVGL drive letter of the MicroCS VFS, `0` = no file system driver |
 | `MCS_LVGL_AUTO_HANDLER` | `0` | `1`: `lv_timer_handler()` runs while scripts sleep and in the runtime loop |
 | `MCS_LVGL_CLEANUP_ON_CLOSE` | `1` | closing the VM deletes the objects, timers and animations of its scripts |
-| `MCS_LVGL_LOCK()` / `MCS_LVGL_UNLOCK()` | empty | wrap every LVGL call (GUI mutex); define both |
+| `MCS_LVGL_LOCK()` / `MCS_LVGL_UNLOCK()` | empty | wrap every LVGL call (recursive GUI mutex); define both |
+| `MCS_LVGL_ASYNC` | threads + `AUTO_HANDLER` | default of `cfg.async_lvgl`: the GUI application runs on its own task (below) |
+| `MCS_APP_THREAD_HEAP` / `MCS_APP_THREAD_STACK` | 2 × `MCS_THREAD_HEAP` / `MCS_THREAD_STACK` + 4 KB | heap and stack of that task (a heap that does not fit falls back to the thread size) |
+| `MCS_LVGL_THREAD_GUARD` | `1` | refuse LVGL callbacks that arrive on a task that does not own the VM (threads only) |
 | `MCS_ROM_GLOBALS_MAX` | `4` | flat flash tables per VM; the binding uses one or two |
 
 ## The C API
@@ -227,7 +243,11 @@ Set these in `mcs_user_config.h` or with `-D` (documented in [CONFIGURATION](CON
 bool     mcs_lvgl_open_lib(mcs_vm_t* vm);       /* after lv_init(); false when LVGL is not compiled in */
 void     mcs_lvgl_close_lib(mcs_vm_t* vm);      /* called by mcs_free; call earlier to detach */
 bool     mcs_lvgl_fs_register(void* vfs, char letter);   /* serve a MicroCS VFS as an LVGL drive */
-uint32_t mcs_lvgl_poll(mcs_vm_t* vm);           /* one lv_timer_handler(); returns ms to the next timer */
+uint32_t mcs_lvgl_poll(mcs_vm_t* vm);           /* one lv_timer_handler(); returns ms to the next timer;
+                                                   nothing from inside one of vm's callbacks (not reentrant) */
+bool     mcs_lvgl_in_callback(mcs_vm_t* vm);    /* inside one of vm's LVGL callbacks: poll no HAL events / jobs now */
+void     mcs_lvgl_release_files(void);          /* close the files LVGL's image cache holds (before rm / mv / put) */
+void     mcs_lvgl_fs_unregister(void* vfs);     /* detach the LVGL drive before that file system goes away */
 uint32_t mcs_lvgl_version(void);                /* MAJOR*10000 + MINOR*100 + PATCH of the LVGL it was built against */
 ```
 
@@ -256,13 +276,23 @@ build/mcs_lvgl --sim --lvgl=320x240 tools/studio/templates/33-lvgl/hello_label.c
 signature, hover shows the C prototype and signature help follows the cursor. The data
 (`tools/studio/lvgl_api.js`, about 350 KB) loads lazily the first time a script mentions `lv_` or `LV_`, so Studio starts as fast as before.
 The **LVGL graphics** template category needs a firmware that reports the `Lvgl` capability; other firmwares hide it.
+When deleting a file while a foreground script is running, Studio asks for confirmation and stops that script before deleting. Scheduled jobs may continue running.
+With the application task (`Runtime.AsyncRun=1` in `caps`) nothing is stopped: files are deleted, uploaded and downloaded while the GUI runs, Run
+replaces the running application and Stop ends it.
 
 ## Tests
 
-* `make lvgl-test LVGL_DIR=<v8 or v9 checkout>`: `tests/lvgl/t01…t17` run on the in-memory display and are compared with their `.out`. The first
+* `make lvgl-test LVGL_DIR=<v8 or v9 checkout>`: `tests/lvgl/t01…t18` run on the in-memory display and are compared with their `.out`. The first
   line of a test is `// args: …` (options for `mcs`), an optional second line `// only: v8` or `// only: v9` skips it on the other major.
   Covered: objects, styles, events, timers and animations, deleted objects, v8 names on both, file system (BMP, PNG, binary fonts, TinyTTF),
-  widgets, arrays, callbacks, observers, `lv_msg`, the capability, object/callback/GC churn, and explicit font cleanup.
+  widgets, arrays, callbacks, observers, `lv_msg`, the capability, object/callback/GC churn, explicit font cleanup, and storage reuse
+  (lines, button maps and deleted objects do not grow the LVGL heap, a finished timer is disposed).
+* `make lvgl-cleanup-test`: freeing a VM removes its callbacks, objects and the styles it added to objects that outlive it.
+* `make lvgl-async-runtime-test` (POSIX threads): the application task keeps its timers running through a tight loop, the shell deletes
+  files (also an image on screen, within milliseconds), runs code, Run replaces the application, Stop is synchronous, a callback exception
+  ends `Thread.Sleep`, boot/main/jobs share the task. `make lvgl-thread-guard-test`: callbacks from a foreign task are refused.
+  `make lvgl-gen-test`: every generated wrapper takes `MCS_LVGL_LOCK`; style / image-button sources are copied.
+* `node tests/studio/test_lvgl_delete_without_stop.js build/mcs_lvgl` (built with `OS=posix`): Studio with the application task.
 * `node tests/studio/test_lvgl.js`: IntelliSense data; `node tests/studio/test_templates.js build/mcs_lvgl --only=lvgl`: the Studio LVGL templates run
   on the in-memory display.
 * ASan/UBSan with LVGL using the C allocator and LeakSanitizer expose native lifetime issues that the default LVGL pool allocator can hide. In LVGL 9.2.2, drawing a partially populated line chart can trigger a signed-overflow UBSan report in LVGL `lv_chart.c:847` (the `LV_CHART_POINT_NONE` sentinel); this is upstream code, not a clean sanitizer result.
@@ -288,10 +318,36 @@ create them, and the CI `lvgl-api` job publishes the all-releases tables as the 
 
 ## Limits
 
-* LVGL runs on one thread. Use `MCS_LVGL_LOCK` with an RTOS GUI task; do not call LVGL from a second script thread without it.
+* LVGL runs on one thread: the task that owns the VM (see *C# callbacks only run on the task that owns the VM*). Use `MCS_LVGL_LOCK`
+  with an RTOS GUI task; do not call LVGL from a second script thread (`Thread.Start`) - those VMs have no LVGL binding.
 * Scripts are interpreted: they are fine for building screens and reacting to events, not for per-pixel drawing in a draw callback.
   Heavy work (image decoding, fonts) is LVGL's C code and runs at full speed.
 * Memory: LVGL's own pool (`LV_MEM_SIZE`) holds the widgets; MicroCS adds only the C# values that refer to them. See [MEMORY](MEMORY.md).
 * Tested on the host with LVGL 8.3.11 and 9.2.2 and compiled against 8.0.0 … 9.6.0. The **ESP-IDF, Zephyr and PlatformIO integrations are written but
   have not been built here** (no toolchains), and nothing has run on a real display yet; please report problems.
 * The v8/v9 name maps cover renames, not behaviour changes between LVGL releases.
+
+### Run the application on a separate task
+
+With threads (`MCS_OS`) and `MCS_LVGL_AUTO_HANDLER=1` this is the default (`MCS_LVGL_ASYNC`, ESP-IDF / Zephyr: `CONFIG_MICROCS_LVGL_ASYNC`);
+otherwise set `cfg.async_lvgl = true` before `mcs_runtime_start`. Initialize LVGL and the display first and provide the LVGL tick. The
+application - `/boot.cs`, `/main.cs`, Studio's Run, LVGL callbacks and its scheduler jobs, a Studio project's `jobs.cfg` - runs in its own VM
+on its own OS task, and that task runs `lv_timer_handler()`:
+
+* at VM safepoints (every 5 ms in a tight loop, and while the script sleeps), never in the middle of one of its LVGL callbacks: an event
+  handler's loop or a `Thread.Sleep` in a callback does not re-enter LVGL, HAL events or jobs;
+* after the entry script returns, until Stop: a GUI built by a finite script stays alive with its callbacks;
+* busy scripts block for one tick only every 50 ms (the RTOS idle task feeds the watchdog), so they keep their speed.
+
+The shell stays free on its own task: Studio uploads, downloads, deletes, renames and runs commands while the GUI is on screen. Before a file
+is deleted, renamed or replaced, the shell asks the application task to close what LVGL's image cache holds open (and to drop its decoded
+pixels, so a re-uploaded image shows the new one); this takes a few milliseconds. `runbg <file>` (Studio's Run) **replaces** a running
+application, `runstop` waits until it has ended and its GUI is cleaned up, and the screen is redrawn after the cleanup: the last frame of a
+stopped application does not stay on the display.
+
+* No other task may run `lv_timer_handler()` once the application starts (with `esp_lvgl_port`: `lvgl_port_stop()` after the display is set
+  up). Between applications LVGL is idle.
+* The task needs its own heap and stack: `MCS_APP_THREAD_HEAP` (default twice `MCS_THREAD_HEAP`) and `MCS_APP_THREAD_STACK` (default
+  `MCS_THREAD_STACK` + 4 KB, LVGL renders on it). When the heap does not fit, the ordinary thread size is used.
+* The shell and the application have separate VM globals: console commands run in the shell VM, which has no LVGL binding. Studio therefore
+  runs a *Run selection* that uses LVGL on the application task, too. Only one application owns LVGL at a time.

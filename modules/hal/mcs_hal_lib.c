@@ -1504,6 +1504,79 @@ static const mcs_reg_t i2s_fns[] = {
     MCS_FN("Close", i2s_close, 1), MCS_REG_END
 };
 
+/* ------------------------------------------------------------- Microphone (PDM, HAL v7) */
+/* Microphone.Open(mic, sampleRate[, channels[, gainDb]]), Microphone.Read(mic, samples[, timeoutMs])
+ * -> int[] of signed 16-bit samples (interleaved when stereo), Microphone.ReadBytes(mic, bytes[, ms]),
+ * Microphone.Level(mic, samples[, ms]) -> RMS 0..32767, Microphone.Close(mic), Microphone.Count */
+NATIVE(mic_open) {
+    if (argc < 2) { mcs_raise(vm, "ArgumentException", "Microphone: expected at least 2 arguments"); return mcs_null(); }
+    INT_ARG(0, mic); INT_ARG(1, rate); OPT_INT(2, ch, 1); OPT_INT(3, gain, 0);
+    if (mic < 0 || mic >= HAL()->mic_count) return range_fail(vm, "Microphone: no such microphone");
+    if (rate < 1000 || rate > 96000) return range_fail(vm, "Microphone: sample rate 1000..96000");
+    if (ch < 1 || ch > 2) return range_fail(vm, "Microphone: 1 or 2 channels");
+    if (gain < -20 || gain > 20) return range_fail(vm, "Microphone: gain -20..20 dB");
+    mcs_mic_cfg_t c = { (uint32_t)rate, (uint8_t)ch, (int8_t)gain, { 0, 0 } };
+    RC("Microphone.Open", HAL()->mic_open(CTX(), mic, &c));
+    return mcs_null();
+}
+static int mic_fill(mcs_vm_t* vm, int mic, uint8_t* buf, size_t n, uint32_t timeout) {
+    /* collect n bytes: the first chunk may wait timeout_ms, the rest of a block follows at once */
+    size_t got = 0;
+    while (got < n) {
+        int rc = HAL()->mic_read(CTX(), mic, buf + got, n - got, got ? 200 : timeout);
+        if (rc < 0) return rc;
+        if (rc == 0) break;
+        got += (size_t)rc;
+        if (mcs_safepoint(vm)) break;
+    }
+    return (int)(got & ~(size_t)1);
+}
+NATIVE(mic_read) {
+    if (argc < 2) { mcs_raise(vm, "ArgumentException", "Microphone: expected at least 2 arguments"); return mcs_null(); }
+    INT_ARG(0, mic); INT_ARG(1, count); OPT_INT(2, timeout, 1000);
+    if (count < 0 || (size_t)count * 2 > MCS_HAL_MAX_XFER) return range_fail(vm, "sample count");
+    uint8_t buf[MCS_HAL_MAX_XFER];
+    int rc = mic_fill(vm, mic, buf, (size_t)count * 2, (uint32_t)timeout);
+    if (rc < 0) return hal_fail(vm, "Microphone.Read", rc);
+    int got = rc / 2;
+    mcs_value_t a = mcs_new_array(vm, (uint32_t)got);
+    for (int i = 0; i < got; i++) mcs_set_index(a, (uint32_t)i, mcs_int((int16_t)(buf[2 * i] | buf[2 * i + 1] << 8)));
+    return a;
+}
+NATIVE(mic_read_bytes) {
+    if (argc < 2) { mcs_raise(vm, "ArgumentException", "Microphone: expected at least 2 arguments"); return mcs_null(); }
+    INT_ARG(0, mic); OPT_INT(2, timeout, 1000);
+    int n = count_arg(vm, argv[1]);
+    if (n < 0) return mcs_null();
+    uint8_t buf[MCS_HAL_MAX_XFER];
+    int rc = mic_fill(vm, mic, buf, (size_t)n & ~(size_t)1, (uint32_t)timeout);
+    return rc < 0 ? hal_fail(vm, "Microphone.ReadBytes", rc) : bytes_val(vm, buf, (size_t)rc);
+}
+NATIVE(mic_level) {     /* RMS of the next `samples` samples: a sound level meter in one call */
+    if (argc < 2) { mcs_raise(vm, "ArgumentException", "Microphone: expected at least 2 arguments"); return mcs_null(); }
+    INT_ARG(0, mic); INT_ARG(1, count); OPT_INT(2, timeout, 1000);
+    if (count <= 0 || (size_t)count * 2 > MCS_HAL_MAX_XFER) return range_fail(vm, "sample count");
+    uint8_t buf[MCS_HAL_MAX_XFER];
+    int rc = mic_fill(vm, mic, buf, (size_t)count * 2, (uint32_t)timeout);
+    if (rc < 0) return hal_fail(vm, "Microphone.Level", rc);
+    int got = rc / 2;
+    if (!got) return mcs_int(0);
+    int64_t sum = 0, sq = 0;
+    for (int i = 0; i < got; i++) sum += (int16_t)(buf[2 * i] | buf[2 * i + 1] << 8);
+    int32_t mean = (int32_t)(sum / got);                 /* remove the DC offset PDM mics have */
+    for (int i = 0; i < got; i++) { int32_t v = (int16_t)(buf[2 * i] | buf[2 * i + 1] << 8) - mean; sq += (int64_t)v * v; }
+    uint64_t m = (uint64_t)(sq / got), r = 0, bit = (uint64_t)1 << 62;
+    while (bit > m) bit >>= 2;
+    while (bit) { if (m >= r + bit) { m -= r + bit; r = (r >> 1) + bit; } else r >>= 1; bit >>= 2; }
+    return mcs_int((mcs_int_t)(r > 32767 ? 32767 : r));
+}
+NATIVE(mic_close) { INT_ARG(0, mic); RC("Microphone.Close", HAL()->mic_close(CTX(), mic)); return mcs_null(); }
+NATIVE(mic_count) { return mcs_int(HAL()->mic_count); }
+static const mcs_reg_t mic_fns[] = {
+    MCS_FN("Open", mic_open, -1), MCS_FN("Read", mic_read, -1), MCS_FN("ReadBytes", mic_read_bytes, -1),
+    MCS_FN("Level", mic_level, -1), MCS_FN("Close", mic_close, 1), MCS_GET("Count", mic_count), MCS_REG_END
+};
+
 /* ------------------------------------------------------------- QSPI */
 NATIVE(qspi_open) {
     const mcs_qspi_config_t* c = argc == 2 ? (const mcs_qspi_config_t*)mcs__cfg_get(argv[1], MCS__CFG_QSPI) : NULL;
@@ -1657,6 +1730,7 @@ NATIVE(hal_delay_us) {
     return mcs_null();
 }
 NATIVE(hal_reset) { NEED(reset, "Hal.Reset"); RC("Hal.Reset", HAL()->reset(CTX())); return mcs_null(); }
+NATIVE(hal_bootloader) { NEED(bootloader, "Hal.Bootloader"); RC("Hal.Bootloader", HAL()->bootloader(CTX())); return mcs_null(); }
 NATIVE(hal_uid) {
     const mcs_hal_t* h = HAL();
     uint8_t id[32];
@@ -1680,7 +1754,7 @@ static const mcs_reg_t hal_fns[] = {
     MCS_GET("Board", hal_board),
     MCS_FN("Has", hal_has, 1), MCS_FN("Poll", hal_poll, 0), MCS_FN("Run", hal_run, -1),
     MCS_GET("Micros", hal_micros), MCS_FN("DelayMicroseconds", hal_delay_us, 1), MCS_FN("Reset", hal_reset, 0),
-    MCS_GET("UniqueId", hal_uid), MCS_GET("CpuHz", hal_cpuhz), MCS_GET("DroppedEvents", hal_dropped),
+    MCS_FN("Bootloader", hal_bootloader, 0), MCS_GET("UniqueId", hal_uid), MCS_GET("CpuHz", hal_cpuhz), MCS_GET("DroppedEvents", hal_dropped),
     MCS_FN("OnEvent", hal_onevent, 2), MCS_FN("Post", hal_post, -1), MCS_REG_END
 };
 
@@ -1812,6 +1886,7 @@ void mcs_hal_open_lib_ex(mcs_vm_t* vm, const mcs_hal_t* h, unsigned flags) {
         mcs_register_module(vm, "I2S", i2s_fns);
         mcs_register_consts(vm, "I2S", i2s_consts);
     }
+    if (h && h->mic_open && h->mic_read && h->mic_close) mcs_register_module(vm, "Microphone", mic_fns);
     if (h && (h->qspi_command != NULL)) mcs_register_module(vm, "QSPI", qspi_fns);
     mcs__can_open(vm);
     if (h && (h->wdt_start != NULL)) mcs_register_module(vm, "Watchdog", wdt_fns);

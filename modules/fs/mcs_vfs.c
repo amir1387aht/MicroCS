@@ -296,6 +296,7 @@ const char* mcs_vfs_strerror(int e) {
     case MCS_VFS_EINVAL: return "invalid argument";
     case MCS_VFS_ENOMEM: return "out of memory";
     case MCS_VFS_ENAMETOOLONG: return "path too long";
+    case MCS_VFS_EBUSY: return "file is open (busy)";
     default: return "I/O error";
     }
 }

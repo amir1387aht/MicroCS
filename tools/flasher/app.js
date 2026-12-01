@@ -4,7 +4,9 @@ import {
   assetFor,
   verifyAsset,
   validateImage,
+  verifyMcubootImage,
   writeUf2,
+  SWD_USB_FILTERS,
 } from "./core.js";
 import { Stm32Uart, Stm32Dfu } from "./stm32.js";
 const $ = (id) => document.getElementById(id);
@@ -13,6 +15,8 @@ const methods = {
   uart: "UART · STM32 ROM bootloader",
   dfu: "USB · STM32 DFU",
   uf2: "USB · BOOTSEL drive",
+  mcuboot: "USB serial · MCUboot recovery",
+  swd: "USB · SWD debugger (CMSIS-DAP)",
 };
 let boards = [],
   catalog,
@@ -44,8 +48,9 @@ function release() {
 }
 function capable() {
   if (!window.isSecureContext) return false;
-  if (["esp", "uart"].includes($("method").value)) return !!navigator.serial;
-  if ($("method").value === "dfu") return !!navigator.usb;
+  if (["esp", "uart", "mcuboot"].includes($("method").value))
+    return !!navigator.serial;
+  if (["dfu", "swd"].includes($("method").value)) return !!navigator.usb;
   return !!window.showDirectoryPicker;
 }
 function updateButton() {
@@ -57,12 +62,20 @@ function updateInstructions() {
     method = $("method").value;
   if (!board) return;
   $("instructions").textContent =
-    method === "dfu"
+    board.methodInstructions?.[method] ||
+    (method === "dfu"
       ? "USB DFU: connect the Black Pill’s USB port, hold BOOT0 high and reset. Windows may need WinUSB for the STM32 bootloader (0483:df11), not ST-LINK. USB DFU cannot uniquely identify the MCU: confirm this is an F411CE Black Pill. After verified flashing, set BOOT0 low and press RESET."
-      : board.instructions.split(" USB DFU:")[0];
+      : board.instructions.split(" USB DFU:")[0]);
   $("consentText").textContent =
     "I’ve selected the exact board and backed up my files. Flashing can erase saved scripts, settings and the filesystem. " +
     (method === "uart" ? "STM32 UART erases the entire flash. " : "") +
+    (method === "mcuboot"
+      ? "MCUboot replaces the MicroCS firmware; files on the board are kept. "
+      : "") +
+    (method === "swd"
+      ? "SWD writes only the firmware area below the file system, so files are kept - unless the chip is protected: then a full chip erase, which you confirm separately, deletes everything on it. " +
+        (board.swd?.variant ? "It replaces the board’s factory bootloader. " : "")
+      : "") +
     "Keep power connected.";
   $("verifyStep").textContent =
     method === "uf2" ? "Confirm the REPL in Studio" : "Verify installation";
@@ -120,7 +133,8 @@ async function loadFirmware() {
   const board = selectedBoard(),
     rel = release();
   if (!rel || !board) return;
-  const asset = assetFor(rel, board);
+  const method = $("method").value;
+  const asset = assetFor(rel, board, method);
   $("releaseLink").href = rel.url;
   $("integrity").textContent = "";
   $("filemeta").textContent = "";
@@ -150,7 +164,11 @@ async function loadFirmware() {
     if (!res.ok)
       throw new Error(`Firmware download failed (HTTP ${res.status}).`);
     const bytes = await verifyAsset(await res.arrayBuffer(), asset);
-    validateImage(bytes, board);
+    validateImage(bytes, board, method);
+    if (board.family === "NRF" && (method !== "swd" || board.swd?.mcubootAt)) {
+      const image = await verifyMcubootImage(method === "swd" ? bytes.subarray(board.swd.mcubootAt) : bytes);
+      log(`MCUboot image: MicroCS ${image.version}, ${bytes.length} bytes`);
+    } else if (board.family === "NRF") log(`nRF54 image from 0x0: ${bytes.length} bytes`);
     if (run !== generation) return;
     firmware = bytes;
     $("integrity").className = "integrity verified";
@@ -204,7 +222,21 @@ async function loadBoards() {
             b.imageChipId < 0)) ||
         (b.family === "STM32" &&
           (!Number.isSafeInteger(b.pid) || b.pid <= 0 || b.pid > 65535)) ||
-        !["ESP32", "RP2", "STM32"].includes(b.family) ||
+        (b.family === "NRF" &&
+          b.methods.includes("mcuboot") &&
+          (!Number.isSafeInteger(b.headerSize) || b.headerSize < 32)) ||
+        (b.methods.includes("swd") &&
+          (b.family !== "NRF" ||
+            !b.swd ||
+            !Array.isArray(b.swd.parts) ||
+            !b.swd.parts.length ||
+            !b.swd.parts.every(Number.isSafeInteger) ||
+            !Number.isSafeInteger(b.swd.limit) ||
+            b.swd.limit <= 0 ||
+            (b.swd.variant !== undefined && !/^[a-z0-9]+$/.test(b.swd.variant)) ||
+            (b.swd.mcubootAt !== undefined &&
+              (!Number.isSafeInteger(b.swd.mcubootAt) || b.swd.mcubootAt <= 0)))) ||
+        !["ESP32", "RP2", "STM32", "NRF"].includes(b.family) ||
         !Array.isArray(b.methods) ||
         !b.methods.length ||
         b.methods.some((m) => !Object.hasOwn(methods, m)),
@@ -259,7 +291,9 @@ async function refresh() {
               !Number.isSafeInteger(a.size) ||
               a.size <= 0 ||
               typeof a.sha256 !== "string" ||
-              !/^[a-f0-9]{64}$/.test(a.sha256),
+              !/^[a-f0-9]{64}$/.test(a.sha256) ||
+              (a.variant !== undefined &&
+                (typeof a.variant !== "string" || !/^[a-z0-9]+$/.test(a.variant))),
           ),
       )
     )
@@ -364,6 +398,47 @@ $("flash").addEventListener("click", async () => {
         );
         status("Verified · reset your board");
       }
+    } else if (method === "swd") {
+      const device = await navigator.usb.requestDevice({ filters: SWD_USB_FILTERS });
+      const { CmsisDap, Nrf54lSwd } = await import("./swd.js");
+      const dap = new CmsisDap(device, log);
+      cleanup = () => dap.close();
+      status("Connecting to the debugger");
+      await dap.open();
+      const nrf = new Nrf54lSwd(dap, log);
+      status("Checking the nRF54");
+      await nrf.connect(board, async () =>
+        window.confirm(
+          "This nRF54 is protected (APPROTECT): it can only be unlocked by erasing the whole chip - firmware, bootloader, settings and ALL files. Erase it and install MicroCS?",
+        ),
+      );
+      status("Installing firmware");
+      await nrf.flash(bytes, progress);
+      await nrf.reset();
+      progress(100, "Verified");
+      status("MicroCS installed");
+      log(
+        board.swd.variant
+          ? "Installed MCUboot + MicroCS and restarted the board. Updates now go over USB: choose “USB serial · MCUboot recovery”. Open Studio on the board's USB serial port."
+          : "Installed and restarted the board. Open Studio on the board's USB serial port.",
+      );
+    } else if (method === "mcuboot") {
+      const port = await navigator.serial.requestPort();
+      const { McubootSerial } = await import("./nrf.js");
+      const boot = new McubootSerial(port, log);
+      cleanup = () => boot.close();
+      status("Looking for the bootloader");
+      await boot.connect(board, (message) => {
+        status(message);
+        $("progressText").textContent = message;
+        log(message);
+      });
+      status("Installing firmware");
+      await boot.flash(bytes, progress);
+      status("MicroCS installed");
+      log(
+        "MCUboot verified the image and restarts the board into MicroCS. Open Studio on the same serial port.",
+      );
     } else {
       const device =
         method === "uart"
@@ -384,6 +459,13 @@ $("flash").addEventListener("click", async () => {
     }
   } catch (e) {
     const cancelled = e.name === "NotFoundError" || e.name === "AbortError";
+    if (e.reconnect) {
+      // a USB bootloader is a new USB device: the browser asks for permission once more
+      status("Bootloader ready · connect again");
+      log(e.message);
+      $("progressText").textContent = e.message;
+      return;
+    }
     status(
       cancelled ? "Connection cancelled" : "Installation stopped",
       !cancelled,
@@ -403,6 +485,7 @@ $("board").addEventListener("change", chooseBoard);
 $("method").addEventListener("change", () => {
   $("consent").checked = false;
   capability();
+  loadFirmware(); // the SWD install of some boards takes another file
 });
 $("release").addEventListener("change", () => {
   $("consent").checked = false;

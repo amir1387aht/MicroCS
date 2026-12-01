@@ -572,6 +572,7 @@ bool mcs_is_instance_of(mcs_vm_t* vm, mcs_value_t v, mcs_string_t* type_name);
 mcs_instance_t* mcs_make_exception(mcs_vm_t* vm, mcs_class_t* cls, const char* msg);
 int mcs_compare_values(mcs_vm_t* vm, mcs_value_t a, mcs_value_t b, bool* ok);
 void mcs_report_error(mcs_vm_t* vm, const char* fmt, ...);
+bool mcs_native_stack_low(void);   /* the native stack is nearly used up (NuttX; else false) */
 void mcs_write(mcs_vm_t* vm, const char* s, size_t n);
 uint32_t mcs_line_of(mcs_function_t* fn, uint32_t pc);
 

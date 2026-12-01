@@ -1,0 +1,35 @@
+# West workspace for the nRF54L boards - nRF54LM20 DK (nRF54LM20A / nRF54LM20B) and the Seeed
+# XIAO nRF54LM20A: Zephyr v4.5.0 (the DK's board files arrived in 4.2, the XIAO's in 4.5).
+#   west init -m https://github.com/amir1387aht/MicroCS --mf ports/zephyr/west-nrf54.yml microcs-ws
+#   cd microcs-ws && west update && west sdk install -t arm-zephyr-eabi
+#   west build -b nrf54lm20dk/nrf54lm20a/cpuapp microcs/ports/zephyr/example
+#   west build -b xiao_nrf54lm20a/nrf54lm20a/cpuapp microcs/ports/zephyr/example
+#   west flash            (west flash --recover once if the chip is protected)
+# Release firmware (MCUboot + MicroCS, what GitHub releases and the Web Flasher ship):
+#   pip install -r bootloader/mcuboot/scripts/requirements.txt
+#   sh microcs/tools/build_nrf54_firmware.sh
+# ports/zephyr/west.yml (Zephyr 4.1) stays the baseline for the other CI boards. The
+# cpuapp/ns targets need TF-M and its modules (see Zephyr's west.yml); they are not covered.
+manifest:
+  self:
+    path: microcs
+  remotes:
+    - name: zephyrproject-rtos
+      url-base: https://github.com/zephyrproject-rtos
+  projects:
+    - name: zephyr
+      remote: zephyrproject-rtos
+      revision: v4.5.0
+      import:
+        name-allowlist:
+          - cmsis
+          - cmsis_6
+          - hal_nordic
+          - littlefs
+          # Bluetooth LE (overlay-ble.conf): BT_ECC / BT_CRYPTO use PSA crypto - Mbed TLS 4.x
+          # in Zephyr 4.4+, whose crypto lives in tf-psa-crypto
+          - mbedtls
+          - tf-psa-crypto
+          # release firmware (tools/build_nrf54_firmware.sh): MCUboot serial recovery uses zcbor
+          - mcuboot
+          - zcbor

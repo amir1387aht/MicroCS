@@ -430,11 +430,25 @@ menu "MicroCS"
         default n
         help
             Off: your own LVGL task calls lv_timer_handler() (wrap it with the
-            same lock the scripts use, MCS_LVGL_LOCK in the config header).
+            same lock the scripts use, MCS_LVGL_LOCK in the config header). C#
+            callbacks then only run when that task is the scripts' task: LVGL
+            callbacks arriving on another task are refused, they would corrupt the VM.
 
     config MICROCS_LVGL_CLEANUP_ON_CLOSE
         bool "Delete the objects, timers and animations a script made when it ends"
         depends on MICROCS_LVGL
         default y
+
+    config MICROCS_LVGL_ASYNC
+        bool "Run the LVGL application on its own task"
+        depends on MICROCS_LVGL && MICROCS_THREADS && MICROCS_LVGL_AUTO_HANDLER
+        default y
+        help
+            boot.cs / main.cs, Studio's Run, LVGL callbacks and their jobs run in a
+            separate VM on their own FreeRTOS task, which also runs lv_timer_handler().
+            The shell stays free, so Studio can upload, delete, download and run
+            commands while a GUI is on screen. No other task may run lv_timer_handler()
+            (with esp_lvgl_port, call lvgl_port_stop() once the display is set up).
+            Sizes: MCS_APP_THREAD_HEAP / MCS_APP_THREAD_STACK in the config header.
 
 endmenu

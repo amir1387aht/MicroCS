@@ -223,5 +223,49 @@
     "pid": 1104,
     "capacity": 2097152,
     "instructions": "UART ROM bootloader: use a 3.3 V USB\u2013UART adapter, common GND, adapter TX \u2192 PA10 (USART1 RX), adapter RX \u2192 PA9 (USART1 TX). Never use 5 V or RS-232 levels. Select system-memory boot via BOOT0/boot option configuration, then reset (see AN2606 for your exact MCU). The normal ST-LINK console port is NOT automatically a ROM bootloader port. After flashing, restore normal boot and reset. For easiest USB installation, download the binary and copy it to the Nucleo ST-LINK drive instead."
+  },
+  {
+    "id": "nrf54lm20dk",
+    "label": "nRF54LM20 DK (nRF54LM20A)",
+    "family": "NRF",
+    "extension": "bin",
+    "methods": ["mcuboot"],
+    "capacity": 983040,
+    "headerSize": 2048,
+    "instructions": "Installs MicroCS through the MCUboot bootloader of the MicroCS release firmware, over the DK's J-Link serial port (115200; the DK shows two ports, choose the one that prints the MicroCS banner). First install, once: program microcs-<version>-nrf54lm20dk.hex from the release page with nRF Connect Programmer or nrfutil device program --firmware <file> --options chip_erase_mode=ERASE_RANGES_TOUCHED_BY_FIRMWARE (your files are kept). Close Studio and other serial apps. A running MicroCS is restarted into the bootloader automatically; if that is not possible, hold BUTTON 0 (SW0), press RESET and release BUTTON 0 when asked. Updates keep the files on the board."
+  },
+  {
+    "id": "xiao_nrf54lm20a",
+    "label": "Seeed Studio XIAO nRF54LM20A (V1, SAMD11 debugger)",
+    "family": "NRF",
+    "extension": "bin",
+    "methods": ["swd"],
+    "capacity": 1048576,
+    "swd": {
+      "parts": [88850954],
+      "limit": 1048576
+    },
+    "instructions": "For the XIAO nRF54LM20A with the on-board SAMD11 debugger (two USB functions: a CMSIS-DAP debugger and a serial port; V2 boards with only one port are the other entry). Plug it in with a USB-C data cable and close Studio, OpenOCD, pyOCD and other flasher tabs. In the browser's list choose the XIAO's debugger. MicroCS is written over SWD into the first 1 MB with the CPU halted, every byte is read back, and the file system at 0x100000 is kept; a protected chip (APPROTECT) is only unlocked with a full erase you confirm separately. Linux: allow WebUSB access to the debugger with a udev rule, e.g. SUBSYSTEM==\"usb\", ATTR{idVendor}==\"2886\", MODE=\"0660\", TAG+=\"uaccess\". Windows and macOS need no driver. Afterwards the MicroCS console is the board's USB serial port (115200); open it in Studio."
+  },
+  {
+    "id": "xiao_nrf54lm20a_v2",
+    "label": "Seeed Studio XIAO nRF54LM20A V2 (native USB)",
+    "family": "NRF",
+    "extension": "bin",
+    "methods": ["swd", "mcuboot"],
+    "capacity": 950272,
+    "headerSize": 2048,
+    "usbBootloader": true,
+    "swd": {
+      "parts": [88850954],
+      "limit": 1048576,
+      "variant": "full",
+      "mcubootAt": 98304
+    },
+    "instructions": "For the XIAO nRF54LM20A V2 (the nRF54LM20A on the nRF54LM20B board, one USB serial port, no SAMD11 debugger). Seeed's factory bootloader only starts firmware signed with Seeed's key, so MicroCS is installed once over SWD, replacing it with the MicroCS bootloader; after that every update goes over USB.",
+    "methodInstructions": {
+      "swd": "First install, once: wire a CMSIS-DAP v2 probe (Raspberry Pi Debug Probe, a DAPLink, a XIAO RP2040 / SAMD21 running DAPLink) to the XIAO's SWDIO, SWCLK and GND pads, power the XIAO over USB, and choose the probe in the browser's list. The flasher writes MCUboot + MicroCS (microcs-<version>-xiao_nrf54lm20a_v2-full.bin) from 0x0 and reads every byte back; the file system at 0x100000 is kept. Seeed's factory firmware may lock the chip (APPROTECT): then only a full erase, which you confirm separately, unlocks it - it removes Seeed's bootloader and everything else. Linux: allow WebUSB access to the probe with a udev rule. Afterwards use \u201cUSB serial \u00b7 MCUboot recovery\u201d for updates.",
+      "mcuboot": "Updates (MicroCS installed once over SWD): plug in the XIAO, close Studio and other serial apps, and choose its USB serial port. A running MicroCS restarts into its bootloader by itself (Hal.Bootloader()); otherwise hold USER, press RESET and release USER. The bootloader is a new USB device (\u201cMicroCS bootloader\u201d): if the browser asks, connect again and choose it. MCUboot checks the signed image before it starts it; files are kept."
+    }
   }
 ]

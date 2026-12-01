@@ -58,6 +58,7 @@ int mcs_os_core(void) {
 #endif
 }
 int mcs_os_smp(void) { return MCS_RTOS_CORES > 1; }
+uintptr_t mcs_os_thread_id(void) { return (uintptr_t)xTaskGetCurrentTaskHandle(); }
 
 static void task_entry(void* p) {
     mcs_os_thread_t* t = (mcs_os_thread_t*)p;
@@ -176,6 +177,7 @@ int mcs_os_core(void) {
 #endif
 }
 int mcs_os_smp(void) { return mcs_os_cores() > 1; }
+uintptr_t mcs_os_thread_id(void) { return (uintptr_t)k_current_get(); }
 
 static void thread_entry(void* a, void* b, void* c) { (void)c; ((void (*)(void*))a)(b); }
 
@@ -271,6 +273,7 @@ int mcs_os_core(void) {
 #endif
 }
 int mcs_os_smp(void) { return mcs_os_cores() > 1; }
+uintptr_t mcs_os_thread_id(void) { return (uintptr_t)pthread_self(); }
 
 typedef struct { void (*fn)(void*); void* arg; } start_t;
 static void* thread_entry(void* p) {
@@ -395,6 +398,15 @@ void mcs_os_irq_unlock(unsigned key) { (void)key; pthread_mutex_unlock(&g_irq); 
 #else
 #define MCS_NX_CORES 1
 #endif
+/* Protected and kernel builds run applications unprivileged: enter_critical_section() and
+ * up_cpu_index() are kernel functions there (they do not link, or mask nothing). No
+ * MicroCS code runs in an interrupt handler on those builds, so a lock between threads is
+ * all mcs_os_irq_lock has to give. */
+#if defined(CONFIG_BUILD_PROTECTED) || defined(CONFIG_BUILD_KERNEL)
+#define MCS_NX_USER 1
+#else
+#define MCS_NX_USER 0
+#endif
 
 struct mcs_os_thread { pthread_t th; int core; };
 struct mcs_os_mutex { pthread_mutex_t m; };
@@ -402,8 +414,16 @@ struct mcs_os_sem { sem_t s; unsigned max; };
 
 const char* mcs_os_name(void) { return "NuttX"; }
 int mcs_os_cores(void) { return MCS_NX_CORES; }
-int mcs_os_core(void) { return (int)up_cpu_index(); }
+int mcs_os_core(void) {
+#if MCS_NX_USER
+    int c = sched_getcpu();
+    return c < 0 ? 0 : c;
+#else
+    return (int)up_cpu_index();
+#endif
+}
 int mcs_os_smp(void) { return MCS_NX_CORES > 1; }
+uintptr_t mcs_os_thread_id(void) { return (uintptr_t)pthread_self(); }
 
 typedef struct { void (*fn)(void*); void* arg; } nx_start_t;
 static void* nx_thread_entry(void* p) {
@@ -492,6 +512,13 @@ void mcs_os_mutex_free(mcs_os_mutex_t* m) { if (m) { pthread_mutex_destroy(&m->m
 mcs_os_sem_t* mcs_os_sem_new(unsigned initial, unsigned max) {
     mcs_os_sem_t* s = (mcs_os_sem_t*)malloc(sizeof *s);
     if (s && sem_init(&s->s, 0, initial)) { free(s); s = NULL; }
+#if defined(CONFIG_PRIORITY_INHERITANCE) && defined(SEM_PRIO_NONE)
+    /* These are signalling semaphores (a thread ended, a channel has items / space): one
+     * thread waits, another posts. With CONFIG_PRIORITY_INHERITANCE NuttX would treat the
+     * poster as a holder and boost / restore priorities wrongly (NuttX docs: disable it for
+     * signalling semaphores with sem_setprotocol(SEM_PRIO_NONE)). */
+    if (s) sem_setprotocol(&s->s, SEM_PRIO_NONE);
+#endif
     if (s) s->max = max;
     return s;
 }
@@ -527,6 +554,22 @@ void mcs_os_free(void* p) { free(p); }
  * 64-bit parts and cannot be squeezed into the `unsigned` key of mcs_os.h, so the saved states
  * live in a small stack that only the holder of the critical section touches: the key is the
  * nesting depth, and unlock is always LIFO. */
+#if MCS_NX_USER
+/* unprivileged: a nestable lock between threads (the key is the nesting depth) */
+static pthread_mutex_t g_irq_m = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t g_irq_owner;
+static volatile unsigned g_irq_depth;
+unsigned mcs_os_irq_lock(void) {
+    if (g_irq_depth && pthread_equal(g_irq_owner, pthread_self())) return g_irq_depth++;
+    pthread_mutex_lock(&g_irq_m);
+    g_irq_owner = pthread_self();
+    return g_irq_depth++;
+}
+void mcs_os_irq_unlock(unsigned key) {
+    g_irq_depth = key;
+    if (!key) pthread_mutex_unlock(&g_irq_m);
+}
+#else
 #define NX_IRQ_DEPTH 8
 static irqstate_t g_irq_saved[NX_IRQ_DEPTH];
 static unsigned g_irq_depth;
@@ -540,6 +583,7 @@ void mcs_os_irq_unlock(unsigned key) {
     g_irq_depth = key;
     leave_critical_section(g_irq_saved[key < NX_IRQ_DEPTH ? key : NX_IRQ_DEPTH - 1]);
 }
+#endif
 
 #endif /* __NuttX__ */
 #else

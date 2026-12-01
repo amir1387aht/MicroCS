@@ -39,7 +39,7 @@ Supported by the simulator, ESP32, RP2, STM32, Arduino and Zephyr ports.
   `GPIO.Pin("PC13")` returns the number.
 * **Only what exists is registered.** If the board has neither native CAN nor the MCP2515 SPI/GPIO transport, there is no `CAN` class.
   `Hal.Has("CAN")` queries native CAN; `Hal.Has("CAN.Mcp2515")` queries external-controller transport. Native CAN is false on MCUs without a controller — scripts can adapt: `if (Hal.Has("DAC")) DAC.Write(0, 2048);`.
-  Names for `Has`: `GPIO GPIO.IRQ UART I2C SPI ADC DAC PWM Timer I2S QSPI CAN Watchdog RTC`,
+  Names for `Has`: `GPIO GPIO.IRQ UART I2C SPI ADC DAC PWM Timer I2S Microphone QSPI CAN Watchdog RTC Reset Bootloader`,
   `GPIO.Configure` `UART.Configure` `I2C.Configure` `SPI.Configure` `QSPI.Configure`
   `PWM.Configure` `ADC.Configure` (full configuration objects), `DMA` `DMA.Memory` `DMA.SPI`
   `DMA.I2C` `DMA.UART` `DMA.QSPI` (transfers that really run in the background),
@@ -150,7 +150,7 @@ Optional arguments are shown in `[brackets]`.
 | `Watchdog.Start(timeoutMs)` · `Watchdog.Feed()` | once started, the script must feed it |
 | `RTC.Now` → Unix seconds · `RTC.Set(seconds)` | |
 | `Hal.Board`, `Hal.ApiVersion`, `Hal.CpuHz`, `Hal.UniqueId` (hex string), `Hal.Micros` | |
-| `Hal.Has(name)`, `Hal.Poll()`, `Hal.Run([ms])`, `Hal.DelayMicroseconds(us)`, `Hal.Reset()` | `Hal.Has` also answers the network names (`"Wifi"`, `"EspNow"`, `"Tls"`, …, see [NETWORK.md](NETWORK.md)) |
+| `Hal.Has(name)`, `Hal.Poll()`, `Hal.Run([ms])`, `Hal.DelayMicroseconds(us)`, `Hal.Reset()`, `Hal.Bootloader()` | `Hal.Has` also answers the network names (`"Wifi"`, `"EspNow"`, `"Tls"`, …, see [NETWORK.md](NETWORK.md)) |
 | `Hal.Options([peripheral])` → `List<string>` | board-specific options for configuration objects |
 | `Hal.OnEvent(n, fn(source, value))`, `Hal.Post(n[, source, value])`, `Hal.DroppedEvents` | user events |
 
@@ -198,6 +198,27 @@ var pan = new Servo(0);            // PWM channel 0
 pan.Angle = 90;                    // centre
 pan.MoveTo(180, 1000);             // sweep in 1 s
 ```
+
+### Microphone (PDM, API v7)
+
+Digital (PDM) microphones deliver signed 16-bit PCM through the board's decimator; one call
+opens the stream, reads block it until audio arrives. `Hal.Has("Microphone")`,
+`Microphone.Count` = number of microphones.
+
+```csharp
+Microphone.Open(0, 16000);                 // mic 0, 16 kHz mono; (0, 16000, 2) stereo, 4th arg gain in dB (-20..20)
+int[] samples = Microphone.Read(0, 160);   // 10 ms of audio, signed 16-bit; stereo is interleaved L, R
+byte[] pcm = Microphone.ReadBytes(0, 256); // raw little-endian PCM (WAV data, sockets, files)
+int level = Microphone.Level(0, 1000);     // RMS of the next 1000 samples, DC removed, 0..32767
+Microphone.Close(0);
+```
+
+`Read` / `ReadBytes` / `Level` take an optional timeout (ms, default 1000) for the first block and
+return fewer samples if the stream stops. Reading a closed microphone throws `IOException`;
+bad rates (1000..96000), channel counts or microphone numbers throw `ArgumentOutOfRangeException`.
+Zephyr: the DMIC API on the devicetree alias `mcs-mic0` (or `dmic0`, `dmic20`, node `pdm20`),
+`CONFIG_AUDIO_DMIC=y` ([ports/zephyr](../ports/zephyr/README.md)); the Seeed XIAO nRF54LM20A has one
+on board. The simulator's microphone 0 plays a 1 kHz tone (amplitude 8000, DC +100).
 
 ### I²S, QSPI, CAN
 | Member | Description |
@@ -253,7 +274,12 @@ API v3 (1.12) adds optional members: `*_configure` for the configuration objects
 `options` table ([Peripheral configuration](PERIPHERALS.md#ports-implementing-v3)), and
 `dma_alloc` / `dma_copy` / `spi_transfer_async` … for background transfers
 ([DMA](DMA.md#ports-implementing-dma)). Boards without them keep working: the library falls
-back to `*_open` and synchronous transfers.
+back to `*_open` and synchronous transfers. API v7 adds `mic_open` / `mic_read` / `mic_close` /
+`mic_count` (PDM microphones: `mic_read` returns up to `n` bytes of 16-bit PCM, waiting up to the
+timeout for the first, `0` when nothing arrived) and `bootloader`: restart into the bootloader that
+installs new firmware - C# `Hal.Bootloader()`, `Hal.Has("Bootloader")`; the Zephyr port implements
+it with the retained boot mode MCUboot's serial recovery reads (`CONFIG_RETENTION_BOOT_MODE`, the
+XIAO nRF54LM20A V2 release), elsewhere it throws `NotSupportedException`.
 Devices on top of the board (LED strips, displays, sensors ...) are not HAL members but
 [drivers](DRIVERS.md): a C# front end plus a per-MCU backend, registered with `mcs_driver_register`.
 

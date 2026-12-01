@@ -1,0 +1,50 @@
+/* I2S on the nRF54LM20 DK through the TDM block (Zephyr I2S API; I2S.Open(0)):
+ *   west build -b nrf54lm20dk/nrf54lm20a/cpuapp microcs/ports/zephyr/example -- \
+ *       -DEXTRA_DTC_OVERLAY_FILE=nrf54lm20dk-tdm.overlay -DCONFIG_I2S=y
+ *   SCK P1.23 (out), FSYNC/LRCK P1.14 (out), SDOUT P1.30, SDIN P1.31 - controller mode only
+ *   (MicroCS drives both clocks), 8/16/24/32-bit words, 1 or 2 channels.
+ * P1.23 was the I2C SCL of nrf54lm20dk_nrf54lm20_common.dtsi: I2C21 moves to SDA P1.13,
+ * SCL P1.24. TDM reaches only P1/P3 (its power domain). */
+/ {
+	aliases {
+		mcs-i2s0 = &tdm;
+	};
+};
+
+&pinctrl {
+	tdm_mcs_default: tdm_mcs_default {
+		group1 {
+			psels = <NRF_PSEL(TDM_SCK_M, 1, 23)>,
+				<NRF_PSEL(TDM_FSYNC_M, 1, 14)>,
+				<NRF_PSEL(TDM_SDOUT, 1, 30)>,
+				<NRF_PSEL(TDM_SDIN, 1, 31)>;
+		};
+	};
+
+	i2c21_mcs_tdm_default: i2c21_mcs_tdm_default {
+		group1 {
+			psels = <NRF_PSEL(TWIM_SDA, 1, 13)>,
+				<NRF_PSEL(TWIM_SCL, 1, 24)>;
+			bias-pull-up;
+		};
+	};
+
+	i2c21_mcs_tdm_sleep: i2c21_mcs_tdm_sleep {
+		group1 {
+			psels = <NRF_PSEL(TWIM_SDA, 1, 13)>,
+				<NRF_PSEL(TWIM_SCL, 1, 24)>;
+			low-power-enable;
+		};
+	};
+};
+
+&tdm {
+	status = "okay";
+	pinctrl-0 = <&tdm_mcs_default>;
+	pinctrl-names = "default";
+};
+
+&i2c21 {
+	pinctrl-0 = <&i2c21_mcs_tdm_default>;
+	pinctrl-1 = <&i2c21_mcs_tdm_sleep>;
+};
