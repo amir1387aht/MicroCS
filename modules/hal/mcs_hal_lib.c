@@ -1505,6 +1505,7 @@ static const mcs_reg_t i2s_fns[] = {
 };
 
 /* ------------------------------------------------------------- Microphone (PDM, HAL v7) */
+#if MCS_ENABLE_MICROPHONE
 /* Microphone.Open(mic, sampleRate[, channels[, gainDb]]), Microphone.Read(mic, samples[, timeoutMs])
  * -> int[] of signed 16-bit samples (interleaved when stereo), Microphone.ReadBytes(mic, bytes[, ms]),
  * Microphone.Level(mic, samples[, ms]) -> RMS 0..32767, Microphone.Close(mic), Microphone.Count */
@@ -1555,17 +1556,27 @@ NATIVE(mic_read_bytes) {
 NATIVE(mic_level) {     /* RMS of the next `samples` samples: a sound level meter in one call */
     if (argc < 2) { mcs_raise(vm, "ArgumentException", "Microphone: expected at least 2 arguments"); return mcs_null(); }
     INT_ARG(0, mic); INT_ARG(1, count); OPT_INT(2, timeout, 1000);
-    if (count <= 0 || (size_t)count * 2 > MCS_HAL_MAX_XFER) return range_fail(vm, "sample count");
+    if (count <= 0) return range_fail(vm, "sample count");
     uint8_t buf[MCS_HAL_MAX_XFER];
-    int rc = mic_fill(vm, mic, buf, (size_t)count * 2, (uint32_t)timeout);
-    if (rc < 0) return hal_fail(vm, "Microphone.Level", rc);
-    int got = rc / 2;
-    if (!got) return mcs_int(0);
+    /* A window larger than one MCS_HAL_MAX_XFER buffer is read in chunks: sum and sum-of-squares
+     * accumulate in one pass (variance = E[x^2] - mean^2), so the whole window never needs to sit
+     * in memory at once - only the DC-removal mean does, matching the two-pass version exactly. */
     int64_t sum = 0, sq = 0;
-    for (int i = 0; i < got; i++) sum += (int16_t)(buf[2 * i] | buf[2 * i + 1] << 8);
+    int got = 0, remaining = count;
+    while (remaining > 0) {
+        size_t chunk = (size_t)remaining > MCS_HAL_MAX_XFER / 2 ? (size_t)(MCS_HAL_MAX_XFER / 2) : (size_t)remaining;
+        int rc = mic_fill(vm, mic, buf, chunk * 2, got ? 200 : (uint32_t)timeout);
+        if (rc < 0) return hal_fail(vm, "Microphone.Level", rc);
+        int n = rc / 2;
+        if (!n) break;
+        for (int i = 0; i < n; i++) { int32_t v = (int16_t)(buf[2 * i] | buf[2 * i + 1] << 8); sum += v; sq += (int64_t)v * v; }
+        got += n; remaining -= n;
+    }
+    if (!got) return mcs_int(0);
     int32_t mean = (int32_t)(sum / got);                 /* remove the DC offset PDM mics have */
-    for (int i = 0; i < got; i++) { int32_t v = (int16_t)(buf[2 * i] | buf[2 * i + 1] << 8) - mean; sq += (int64_t)v * v; }
-    uint64_t m = (uint64_t)(sq / got), r = 0, bit = (uint64_t)1 << 62;
+    int64_t var = sq / got - (int64_t)mean * mean;        /* same quantity as the two-pass sum of (x-mean)^2 / got */
+    if (var < 0) var = 0;                                 /* only possible from integer-division rounding */
+    uint64_t m = (uint64_t)var, r = 0, bit = (uint64_t)1 << 62;
     while (bit > m) bit >>= 2;
     while (bit) { if (m >= r + bit) { m -= r + bit; r = (r >> 1) + bit; } else r >>= 1; bit >>= 2; }
     return mcs_int((mcs_int_t)(r > 32767 ? 32767 : r));
@@ -1576,6 +1587,7 @@ static const mcs_reg_t mic_fns[] = {
     MCS_FN("Open", mic_open, -1), MCS_FN("Read", mic_read, -1), MCS_FN("ReadBytes", mic_read_bytes, -1),
     MCS_FN("Level", mic_level, -1), MCS_FN("Close", mic_close, 1), MCS_GET("Count", mic_count), MCS_REG_END
 };
+#endif /* MCS_ENABLE_MICROPHONE */
 
 /* ------------------------------------------------------------- QSPI */
 NATIVE(qspi_open) {
@@ -1886,9 +1898,11 @@ void mcs_hal_open_lib_ex(mcs_vm_t* vm, const mcs_hal_t* h, unsigned flags) {
         mcs_register_module(vm, "I2S", i2s_fns);
         mcs_register_consts(vm, "I2S", i2s_consts);
     }
+#if MCS_ENABLE_MICROPHONE
     if (h && h->mic_open && h->mic_read && h->mic_close) mcs_register_module(vm, "Microphone", mic_fns);
+#endif
     if (h && (h->qspi_command != NULL)) mcs_register_module(vm, "QSPI", qspi_fns);
-    mcs__can_open(vm);
+
     if (h && (h->wdt_start != NULL)) mcs_register_module(vm, "Watchdog", wdt_fns);
     if (h && (h->rtc_get != NULL)) mcs_register_module(vm, "RTC", rtc_fns);
     mcs__cfg_open(vm, h);                         /* GpioConfig, SpiConfig ... + Hal.Options */

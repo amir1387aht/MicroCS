@@ -37,7 +37,8 @@ names = ["(*mic_open)", "(*mic_read)", "(*mic_close)", "uint8_t mic_count;"]
 pos = [code.find(n) for n in names]
 check(all(p > 0 for p in pos), "mcs_hal_t lacks a mic_* member")
 check(pos == sorted(pos) and min(pos) > code.find("encoder_name"), "mic_* members must be appended after the v6 members")
-check('MCS_CAP("Microphone", CAP_HW(h->mic_open && h->mic_read && h->mic_close)' in read("include", "mcs_capabilities.def"),
+check(re.search(r'MCS_CAP\("Microphone", (MCS_ENABLE_MICROPHONE && )?CAP_HW\(h->mic_open && h->mic_read && h->mic_close\)',
+                read("include", "mcs_capabilities.def")) is not None,
       "Hal.Has(\"Microphone\") missing or not tied to the three calls")
 
 lib = read("modules", "hal", "mcs_hal_lib.c")

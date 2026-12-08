@@ -11,11 +11,16 @@
  *   PWM.Set(0..2) PWM20 = the RGB LED (blue P1.23, red P1.22, green P1.24; active low)
  *   Microphone 0  PDM20 = the on-board MSM261 PDM microphone (CLK P1.13, DIN P1.14), powered
  *                 from the nPM1300 LDO1 (board files: boot-on, 3.3 V)
+ *   Charger       the on-board nPM1300 PMIC's charger: C# `Charger` (CONFIG_MICROCS_NPM1300_CHARGER=y,
+ *                 Drivers.Has("charger"))
+ *   Imu           the on-board LSM6DS3TR-C: C# `Imu` (CONFIG_MICROCS_IMU=y, Drivers.Has("imu"); the
+ *                 `imu0` alias comes from Zephyr's own board file)
  *   Pin names     "LED0" blue, "LED1" red, "LED2" green (active low), "SW0" = the user button P0.09
  *   Files         LittleFS on 996 KB of RRAM at 0x100000, BLE bonds in 16 KB at 0x1F9000
  *   Firmware      mcs_code_partition, 1024 KB from 0x0 (CONFIG_USE_DT_CODE_PARTITION=y)
  * The PWM LED channels and the "LED" GPIO names drive the same pins - use one or the other.
- * The board's 64 Mbit PY25Q64 SPI flash (SPI00) stays off. */
+ * The board's 64 Mbit PY25Q64 SPI flash (SPI00) stays off here: add
+ * xiao_nrf54lm20a-extflash.overlay + .conf to put the files on it instead (8 MB, V1 boards). */
 #include <zephyr/dt-bindings/pwm/pwm.h>
 
 / {

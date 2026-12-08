@@ -362,6 +362,7 @@ try {
       );
     }
   }
+  await page.selectOption("#family", "STM32");
   await page.selectOption("#board", "blackpill_f411ce");
   await ready();
   await page.selectOption("#method", "dfu");

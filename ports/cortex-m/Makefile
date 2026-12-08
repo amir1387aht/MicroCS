@@ -20,13 +20,14 @@ M33 := -mcpu=cortex-m33 -mthumb -mfpu=fpv5-sp-d16 -mfloat-abi=hard
 # target: cpu flags, profile flags, flash, ram
 # The 256 KB-flash emulated M0 targets omit FileStream, JSON and the external MCP2515
 # transport (there is no physical SPI CAN controller in this reference board).
+# No PDM/I2S microphone exists on this reference board either; omit Microphone.
 # No native encoder counter exists in this simulated board; retain GPIO fallback.
 # This reference board also has no LED-strip transport; do not register WS2812.
 # Native/simulated CAN remains enabled. Keep the actual 256 KB linker limit.
 # These small reference boards use only a static pool and a 2 KiB libc heap.
 # Keep all selected features within 256 KiB flash using the compact VM layout.
 # These reference boards do not register ROM global tables or use LVGL.
-M0_SLIM := -DMCS_ROM_GLOBALS_MAX=0 -DMCS_VM_COMPACT=1 -DMCS_ENABLE_POOL_REGIONS=0 -DMCS_ENABLE_WS2812=0 -DMCS_ENABLE_FILE_STREAMS=0 -DMCS_ENABLE_ENCODER_HW=0 -DMCS_ENABLE_JSON=0 -DMCS_ENABLE_MCP2515=0 -flto
+M0_SLIM := -DMCS_ROM_GLOBALS_MAX=0 -DMCS_VM_COMPACT=1 -DMCS_ENABLE_POOL_REGIONS=0 -DMCS_ENABLE_WS2812=0 -DMCS_ENABLE_FILE_STREAMS=0 -DMCS_ENABLE_ENCODER_HW=0 -DMCS_ENABLE_JSON=0 -DMCS_ENABLE_MCP2515=0 -DMCS_ENABLE_MICROPHONE=0 -flto
 RUNTIME := -DMCS_ENABLE_COMPILER=0 -DMCS_ENABLE_DISASM=0 -DMCS_ENABLE_SHELL=0 -DMCS_ENABLE_SCHED=0
 TARGETS := m0-runtime m0-lowram m4-full m33-full m33-shell
 # Runtime-only M0 also uses heap-backed native arguments to stay within flash.

@@ -1,6 +1,12 @@
 /* MicroCS port for Zephyr RTOS - portable driver APIs only. See mcs_port_zephyr.h. */
 #include "mcs_port_zephyr.h"
 #include "mcs_driver.h"
+#ifdef MCS_Z_NPM1300_CHARGER
+#include "mcs_port_zephyr_npm1300.h"
+#endif
+#ifdef MCS_Z_IMU
+#include "mcs_port_zephyr_imu.h"
+#endif
 #include <string.h>
 #include <zephyr/kernel.h>
 #include <zephyr/version.h>
@@ -229,7 +235,11 @@ static void uart_isr(const struct device* dev, void* ud) {
     rxring_t* r = (rxring_t*)ud;
     uint8_t c;
     bool was_empty = r->head == r->tail, got = false;
-    while (uart_irq_update(dev) && uart_irq_rx_ready(dev)) {
+    /* uart_irq_update() returns int up to Zephyr 4.4 and void from 4.5: call it as a statement
+     * (its result was always 1 in practice) so the same code builds on every release */
+    for (;;) {
+        uart_irq_update(dev);
+        if (!uart_irq_rx_ready(dev)) break;
         while (uart_fifo_read(dev, &c, 1) == 1) {
             uint16_t next = (uint16_t)((r->head + 1) % MCS_ZEPHYR_UART_RXBUF);
             if (next != r->tail) { r->buf[r->head] = c; r->head = next; got = true; }
@@ -1437,6 +1447,12 @@ void mcs_zephyr_hal_init(mcs_hal_t* hal, const mcs_zephyr_cfg_t* cfg) {
     mcs_driver_register_default(&z_ws2812);       /* "ws2812" driver on the led-strip alias */
 #endif
     hal->cpu_hz = z_cpu_hz();
+#ifdef MCS_Z_NPM1300_CHARGER
+    mcs_zephyr_npm1300_register();                /* "charger" driver (not part of MicroCS's HAL) */
+#endif
+#ifdef MCS_Z_IMU
+    mcs_zephyr_imu_register();                    /* "imu" driver (not part of MicroCS's HAL) */
+#endif
 #if MCS_ENABLE_BLE
     mcs_ble_set(mcs_zephyr_ble());                /* C# Ble ... on the Zephyr host (CONFIG_MICROCS_BLE) */
 #endif

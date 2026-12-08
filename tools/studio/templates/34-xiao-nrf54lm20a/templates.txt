@@ -1,0 +1,30 @@
+# MicroCS Studio templates for the Seeed Studio XIAO nRF54LM20A: its charger, IMU and PDM
+# microphone board extensions (ports/zephyr/mcs_port_zephyr_npm1300.c, mcs_port_zephyr_imu.c;
+# docs/guides/ZEPHYR.md), and its file system (RRAM, or the 8 MB SPI flash with xiao_nrf54lm20a-extflash.overlay). Charger and Imu are MicroCS
+# drivers, not fixed Hal.Has(...) capabilities (include/mcs_capabilities.def), so every script
+# checks Drivers.Has("charger") / Drivers.Has("imu") itself instead of a "requires:" capability -
+# `requires: none` for those two is correct, not a placeholder.
+category: XIAO nRF54LM20A
+requires: none
+
+[charger_status.cs] Battery charger status
+requires: Float, Format
+Read the on-board nPM1300's charging state, battery voltage/current and VBUS presence in a loop.
+
+[imu_tilt.cs] IMU tilt from the accelerometer
+requires: Math, Float, Format
+Pitch and roll from the on-board LSM6DS3TR-C's accelerometer, plus the raw gyro rates.
+
+[imu_configure.cs] Custom IMU range and sample rate
+requires: Float, Format
+Imu.Configure(accelRangeG, accelRateHz, gyroRangeDps, gyroRateHz) - custom configuration for
+the accelerometer/gyroscope, like Microphone's gain argument for the PDM microphone.
+
+[mic_gain.cs] PDM microphone gain sweep
+requires: Microphone, Format
+Microphone.Open's gain argument (-20..20 dB) on the on-board PDM microphone, and the
+ArgumentOutOfRangeException outside that range.
+
+[ext_flash_info.cs] File system space (RRAM or 8 MB SPI flash)
+requires: Filesystem, Filesystem.Streams, Format
+DriveInfo on this board's file system and, with the 8 MB SPI flash overlay, a 1 MB file.
