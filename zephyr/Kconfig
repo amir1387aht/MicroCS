@@ -25,6 +25,7 @@ config MICROCS_PORT
 	imply HWINFO
 	imply REBOOT
 	imply CAN_ACCEPT_RTR if CAN
+	imply THREAD_STACK_INFO
 
 config MICROCS_USER_CONFIG_FILE
 	string "Project config header (mcs_user_config.h)"
@@ -162,6 +163,32 @@ config MICROCS_THREADS
 	  MCS_THREAD_STACK bytes; see overlay-threads.conf). Off: MicroCS stays
 	  the single-threaded runtime. See docs/THREADS.md.
 
+config MICROCS_NPM1300_CHARGER
+	bool "Charger class (nPM1300 / nPM1304 PMIC)"
+	depends on SENSOR
+	select MFD
+	select REGULATOR
+	help
+	  Adds ports/zephyr/mcs_port_zephyr_npm1300.c: a C# `Charger` class (Status, IsCharging,
+	  VBusPresent, BatteryVoltage, BatteryCurrent, DieTemperature, Error) on a devicetree node
+	  compatible with "nordic,npm1300-charger" or "nordic,npm1304-charger" (Seeed Studio XIAO
+	  nRF54LM20A: already there, node `pmic_charger`). Registered as a MicroCS driver
+	  (include/mcs_driver.h), not part of the portable HAL or the fixed capability vocabulary:
+	  query `Drivers.Has("charger")` (`Hal.Has("Charger")` is also true). Without a matching
+	  devicetree node, nothing is registered even with this on. See
+	  ports/zephyr/mcs_port_zephyr_npm1300.h.
+
+config MICROCS_IMU
+	bool "Imu class (accelerometer / gyroscope)"
+	depends on SENSOR
+	help
+	  Adds ports/zephyr/mcs_port_zephyr_imu.c: a C# `Imu` class (Accel, Gyro, Read, Temperature,
+	  Configure) on the devicetree alias `imu0` (Seeed Studio XIAO nRF54LM20A: already there,
+	  the on-board LSM6DS3TR-C). Works with any Zephyr sensor driver that reports
+	  SENSOR_CHAN_ACCEL_XYZ / SENSOR_CHAN_GYRO_XYZ, not only LSM6DSx. Registered as a MicroCS
+	  driver, not part of the portable HAL or the fixed capability vocabulary: query
+	  `Drivers.Has("imu")` (`Hal.Has("Imu")` is also true). See ports/zephyr/mcs_port_zephyr_imu.h.
+
 config MICROCS_RAMFS_SIZE
 	int "RAM filesystem size when there is no persistent filesystem"
 	default 16384
@@ -244,5 +271,14 @@ config MICROCS_LVGL_CLEANUP_ON_CLOSE
 	bool "Delete the objects, timers and animations a script made when it ends"
 	depends on MICROCS_LVGL
 	default y
+
+config MICROCS_LVGL_ASYNC
+	bool "Run the LVGL application on its own thread"
+	depends on MICROCS_LVGL && MICROCS_THREADS && MICROCS_LVGL_AUTO_HANDLER
+	default y
+	help
+	  boot.cs / main.cs, Studio's Run, LVGL callbacks and their jobs run on their
+	  own thread, which also runs lv_timer_handler(); the shell stays free for
+	  Studio. No other thread may run lv_timer_handler().
 
 endif

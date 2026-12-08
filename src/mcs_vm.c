@@ -1,5 +1,8 @@
 /* MicroCS virtual machine: dispatch loop, calls, members, exceptions, API. */
 #include "mcs_internal.h"
+#if MCS_ENABLE_LVGL
+#include "mcs_lvgl.h"
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -23,6 +26,21 @@ static bool nuttx_stack_low(void) {
 }
 #endif
 #endif
+#if defined(MCS_NATIVE_STACK_HOOK) && MCS_NATIVE_STACK_HOOK
+bool mcs_port_native_stack_low(void);   /* supplied by the board port (Zephyr: thread stack bounds) */
+#endif
+/* Native stack nearly used up (NuttX, and ports defining MCS_NATIVE_STACK_HOOK, where the
+ * bounds are known; false elsewhere): the compiler checks it at every nesting level, the VM
+ * before nested script calls. */
+bool mcs_native_stack_low(void) {
+#if defined(__NuttX__) && !defined(CONFIG_DISABLE_PTHREAD)
+    return nuttx_stack_low();
+#elif defined(MCS_NATIVE_STACK_HOOK) && MCS_NATIVE_STACK_HOOK
+    return mcs_port_native_stack_low();
+#else
+    return false;
+#endif
+}
 #if MCS_ENABLE_FLOAT
 #include <math.h>
 #endif
@@ -1106,6 +1124,9 @@ static int hook_tick(mcs_vm_t* vm) {
         (uint32_t)(vm->cfg.ticks_fn(vm->cfg.user_data) - vm->run_start) >= vm->limits.time_ms) {
         vm->abort_reason = MCS_ABORT_TIME; return 1;
     }
+    vm->hook_counter = vm->hook_reload = hook_budget(vm);
+    /* Hooks may invoke nested script callbacks. Reload before calling out so a
+     * callback with its own tight loop still reaches safepoints and Stop. */
     if (vm->cfg.hook_fn && vm->cfg.hook_fn(vm, vm->cfg.user_data)) { vm->abort_reason = MCS_ABORT_HOOK; return 1; }
     vm->hook_counter = vm->hook_reload = hook_budget(vm);
     return 0;
@@ -1234,7 +1255,7 @@ static mcs_result_t run(mcs_vm_t* vm, int base_frame) {
 #define GCPOINT() do { if (vm->gc_wanted) { SAVE_KEEP(); mcs_collect(vm); } } while (0)
 #define SAFEPOINT() do { \
         if (vm->gc_wanted) { SYNC(); mcs_collect(vm); } \
-        if (--vm->hook_counter == 0) { SAVE(); if (hook_tick(vm)) goto on_abort; else RELOAD(); } \
+        if (--vm->hook_counter == 0) { SAVE(); if (hook_tick(vm)) goto on_abort; RELOAD(); if (vm->has_exc) goto on_exception; } \
     } while (0)
 
 #if MCS_COMPUTED_GOTO
@@ -2563,7 +2584,10 @@ void mcs_sleep(mcs_vm_t* vm, uint32_t ms) {
     uint32_t start = mcs_ticks(vm), left = ms;
     for (;;) {
         if (vm->idle_fn) { vm->idle_fn(vm, vm->idle_ud); if (vm->has_exc) return; }
-        if (mcs_safepoint(vm)) return;
+        /* The hook may service LVGL/scheduler callbacks. An exception raised by one
+         * must end the sleep: left pending, it silently disables every later
+         * callback (they refuse to run over a pending exception) until Sleep returns. */
+        if (mcs_safepoint(vm) || vm->has_exc) return;
         if (vm->cfg.ticks_fn) {
             uint32_t el = mcs_ticks(vm) - start;
             if (el >= ms) return;
@@ -2746,6 +2770,10 @@ mcs_vm_t* mcs_new(const mcs_config_t* cfg_in) {
 
 void mcs_free(mcs_vm_t* vm) {
     if (!vm) return;
+#if MCS_ENABLE_LVGL
+    /* Detach callbacks and release LVGL objects while VM values are still alive. */
+    mcs_lvgl_close_lib(vm);
+#endif
     vm->gc_pause++;
     native_args_restore(vm, NULL);
     mcs_free_objects(vm);

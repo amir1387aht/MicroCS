@@ -36,6 +36,10 @@
 #if MCS_ENABLE_FS
 #include "mcs_vfs.h"
 #endif
+#if MCS_ENABLE_THREADS
+#include "mcs_os.h"
+#include "mcs_threads.h"
+#endif
 #include <string.h>
 #include <stdio.h>
 
@@ -55,6 +59,9 @@
 #define LVB_TIMER_UD(t) lv_timer_get_user_data(t)
 #define LVB_COLOR_TO_INT(c) ((mcs_int_t)(lv_color_to_u32(c) & 0xFFFFFFu))
 #define LVB_ANIM_DELETE(v, cb) lv_anim_delete(v, cb)
+/* public through lvgl.h in 9.0-9.2, a private header in some later releases */
+void lv_image_cache_drop(const void * src);
+#define LVB_IMAGE_CACHE_DROP() lv_image_cache_drop(NULL)
 #else
 #define LVB_MALLOC(n) lv_mem_alloc(n)
 #define LVB_FREE(p) lv_mem_free(p)
@@ -65,6 +72,23 @@
 #define LVB_TIMER_UD(t) ((t)->user_data)
 #define LVB_COLOR_TO_INT(c) ((mcs_int_t)(lv_color_to32(c) & 0xFFFFFFu))
 #define LVB_ANIM_DELETE(v, cb) lv_anim_del(v, cb)
+/* in every 8.x library, but lvgl.h only reaches its header (lv_img_cache.h) from 8.1 on */
+void lv_img_cache_invalidate_src(const void * src);
+#define LVB_IMAGE_CACHE_DROP() lv_img_cache_invalidate_src(NULL)
+#endif
+
+/* ---------------------------------------------------------------- tasks
+ * LVGL calls back into C# from lv_timer_handler(). That must happen on the task that
+ * owns the VM: a firmware GUI task running the handler would execute the script on
+ * a second task at the same time as the VM's own one and corrupt it. With threads the
+ * binding remembers the owner and refuses such callbacks (and says so once). */
+#ifndef MCS_LVGL_THREAD_GUARD
+#define MCS_LVGL_THREAD_GUARD 1
+#endif
+#if MCS_ENABLE_THREADS && MCS_LVGL_THREAD_GUARD
+#define LVB_SELF() mcs_os_thread_id()
+#else
+#define LVB_SELF() ((uintptr_t)0)
 #endif
 
 /* ---------------------------------------------------------------- state */
@@ -104,10 +128,12 @@ typedef struct {
     lvb_kept_t* kept;  /* values LVGL points into (static texts, maps) */
 } lvb_objrec_t;
 
-typedef struct lvb_own { struct lvb_own* next; size_t size; } lvb_own_t;   /* + storage */
+typedef struct lvb_own { struct lvb_own* next; size_t size; uint16_t cls; } lvb_own_t;   /* + storage */
+#define LVB_OWN_PAYLOAD(o) ((void*)(((uintptr_t)((o) + 1) + 7u) & ~(uintptr_t)7u))
 
 /* arrays / buffers LVGL keeps pointing to, replaced when the same (kind, k1, k2) is set again */
-typedef struct lvb_slot { struct lvb_slot* next; int kind; const void* k1; const void* k2; size_t size; void* raw; void* mem; } lvb_slot_t;
+typedef struct lvb_slot { struct lvb_slot* next; int kind; const void* k1; const void* k2; size_t size; void* raw; void* mem;
+                          void* stale; /* replaced storage LVGL pointed to until the setter returned */ } lvb_slot_t;
 
 typedef struct lvb_state {
     mcs_vm_t* vm;
@@ -124,6 +150,9 @@ typedef struct lvb_state {
     uint8_t wrapping, closing, has_dying;
     lv_obj_t* initial_screen;
     mcs_idle_fn prev_idle; void* prev_idle_ud;
+    uintptr_t owner;                /* task that opened the binding (LVB_SELF) */
+    volatile uint32_t foreign;      /* callbacks refused because they came from another task */
+    uint8_t foreign_reported;
 } lvb_state_t;
 
 static lvb_state_t* ST(mcs_vm_t* vm) { return (lvb_state_t*)mcs_get_ext(vm, MCS_EXT_LVGL); }
@@ -188,6 +217,124 @@ static void cb_zombify(lvb_state_t* st, lvb_cb_t* c) {
     c->next = st->zombies; st->zombies = c;
 }
 
+/* ---- slots: arrays and buffers LVGL keeps pointing to (chart ext arrays, grid dsc arrays,
+ * line points, button maps, canvas buffers...), keyed by (kind, object, extra). Calling the
+ * same setter again reuses the storage instead of allocating a new block every time (a
+ * live chart or line updated from a timer used to grow the heap until it ran out). Storage
+ * that must grow is replaced and the old block freed later: LVGL points to it until the
+ * setter has returned. An object's slots go when LVGL deletes it, all slots at close. */
+enum { SL_CHART_X = 1, SL_CHART_Y, SL_GRID_COL, SL_GRID_ROW, SL_OSTYLE_COL, SL_OSTYLE_ROW,
+       SL_CAL, SL_CANVAS, SL_LINE, SL_MAP, SL_CTRL, SL_SRC_OBJ,
+       SL_OBJ_LAST = SL_SRC_OBJ,          /* kinds up to here are keyed by an lv_obj_t */
+       SL_STYLE_COL, SL_STYLE_ROW, SL_TRANS, SL_SUBJ_STR, SL_SUBJ_PREV, SL_SUBJ_PTR, SL_SRC_STYLE };
+/* slot key of a kept image source: function, parameter and selector / state */
+#define LVB_SRC_KEY(f, i, s) ((const void*)(((uintptr_t)(f) << 16) ^ ((uintptr_t)(i) << 12) ^ ((uintptr_t)(s) + 1u)))
+
+static lvb_slot_t* slot_find(lvb_state_t* st, int kind, const void* k1, const void* k2) {
+    for (lvb_slot_t* s = st->slots; s; s = s->next)
+        if (s->kind == kind && s->k1 == k1 && s->k2 == k2) return s;
+    return NULL;
+}
+static void slot_free(lvb_slot_t* s) {
+    if (s->raw) LVB_FREE(s->raw);
+    if (s->stale) LVB_FREE(s->stale);
+    LVB_FREE(s);
+}
+/* zeroed storage of `size` bytes aligned to `align` (power of two) */
+static void* slot_block(mcs_vm_t* vm, int kind, const void* k1, const void* k2, size_t size, size_t align) {
+    lvb_state_t* st = ST(vm);
+    lvb_slot_t* s = slot_find(st, kind, k1, k2);
+    size_t need = size + align;
+    if (s && s->size < need) {
+        if (s->stale) LVB_FREE(s->stale);   /* from an earlier call: LVGL let go of it since */
+        s->stale = s->raw; s->raw = NULL; s->size = 0;
+    }
+    if (!s) {
+        s = (lvb_slot_t*)LVB_MALLOC(sizeof *s);
+        if (!s) { mcs_raise(vm, "OutOfMemoryException", "LVGL array"); return NULL; }
+        memset(s, 0, sizeof *s);
+        s->kind = kind; s->k1 = k1; s->k2 = k2;
+        s->next = st->slots; st->slots = s;
+    }
+    if (!s->raw) {
+        s->raw = LVB_MALLOC(need);
+        if (!s->raw) { mcs_raise(vm, "OutOfMemoryException", "LVGL array"); return NULL; }
+        s->size = need;
+    }
+    memset(s->raw, 0, s->size);
+    s->mem = (void*)(((uintptr_t)s->raw + align - 1u) & ~(uintptr_t)(align - 1u));
+    return s->mem;
+}
+static void slots_drop_obj(lvb_state_t* st, const void* obj) {
+    for (lvb_slot_t** pp = &st->slots; *pp; ) {
+        lvb_slot_t* s = *pp;
+        if (s->kind <= SL_OBJ_LAST && s->k1 == obj) { *pp = s->next; slot_free(s); }
+        else pp = &s->next;
+    }
+}
+
+/* a callback LVGL runs on a task that does not own the VM (see LVB_SELF).
+ * An application task (a thread VM) runs lv_timer_handler() itself: a callback from any
+ * other task is a second handler and is refused. The shell's VM is different: firmwares
+ * with their own GUI task (esp_lvgl_port) deliver touch events there. Those are let in
+ * while the VM is idle - between commands, as before - and refused only while it runs
+ * a script, when they would execute on two tasks at once. */
+static int lvb_foreign(lvb_state_t* st) {
+#if MCS_ENABLE_THREADS && MCS_LVGL_THREAD_GUARD
+    if (!st->owner || st->owner == mcs_os_thread_id()) return 0;
+    void* ext = mcs_get_ext(st->vm, MCS_EXT_THREADS);
+    bool app_task = ext && ext != mcs_threads_main_tag();
+    /* with a GUI mutex (MCS_LVGL_LOCK) the firmware chose the shared-GUI-task model
+     * (docs/LVGL.md): keep delivering its events as before */
+    if (!app_task && (MCS_LVGL_HAS_LOCK || (!mcs_running(st->vm) && !st->event_depth))) return 0;
+    st->foreign++;
+    return 1;
+#else
+    (void)st;
+    return 0;
+#endif
+}
+/* Two tasks running lv_timer_handler() - the scripts' task (MCS_LVGL_AUTO_HANDLER, the
+ * application task, a script's own lv_timer_handler() loop) and a firmware GUI task such
+ * as esp_lvgl_port's - corrupt LVGL's heap and display state: hangs, a frozen or garbled
+ * screen, and with them a shell that stops answering. A tiny timer notices it. */
+#if MCS_ENABLE_THREADS && MCS_LVGL_THREAD_GUARD
+static lv_timer_t* g_probe;
+static volatile uint32_t g_probe_owner_at, g_probe_other_at, g_probe_double;
+static volatile uintptr_t g_owner;   /* task of the VM that has the binding open */
+static void probe_tramp(lv_timer_t* t) {
+    (void)t;
+    uintptr_t owner = g_owner;
+    if (!owner) return;
+    uint32_t now = mcs_os_ticks();
+    if (mcs_os_thread_id() == owner) g_probe_owner_at = now; else g_probe_other_at = now;
+    if (g_probe_owner_at && g_probe_other_at &&
+        (uint32_t)(now - g_probe_owner_at) < 1000u && (uint32_t)(now - g_probe_other_at) < 1000u) g_probe_double++;
+}
+/* with a GUI mutex two handler tasks are serialized: only a lock-less build is at risk */
+#define LVB_DOUBLE_HANDLER() (!MCS_LVGL_HAS_LOCK && g_probe_double != 0)
+#else
+static volatile uintptr_t g_owner;
+#define LVB_DOUBLE_HANDLER() 0
+#endif
+/* a warning on the VM's error output that does not become its last error (mcs_vm.c) */
+void mcs_report_error(mcs_vm_t* vm, const char* fmt, ...);
+/* foreign_reported bits: 1 refused callbacks, 2 a second handler task (each said once) */
+#define LVB_REPORT_DUE(st) (((st)->foreign && !((st)->foreign_reported & 1)) || (LVB_DOUBLE_HANDLER() && !((st)->foreign_reported & 2)))
+static void lvb_report_foreign(mcs_vm_t* vm, lvb_state_t* st) {
+    if (LVB_DOUBLE_HANDLER() && !(st->foreign_reported & 2)) {
+        st->foreign_reported |= 2;
+        mcs_report_error(vm, "LVGL: lv_timer_handler() runs on two tasks - this task and a firmware GUI task (esp_lvgl_port?). "
+                 "That corrupts LVGL: stop the other one (lvgl_port_stop()) or build with MCS_LVGL_AUTO_HANDLER=0 and do not call "
+                 "lv_timer_handler() from scripts\n");
+    }
+    if (st->foreign && !(st->foreign_reported & 1)) {
+        st->foreign_reported |= 1;
+        mcs_report_error(vm, "LVGL: %u callback(s) from another task were ignored while a script ran - run lv_timer_handler() only on the "
+                 "task of the scripts (MCS_LVGL_AUTO_HANDLER=1, or the runtime's async_lvgl application task)\n", (unsigned)st->foreign);
+    }
+}
+
 /* finish deletions: dispose the wrappers of deleted objects, free removed callbacks */
 static void reap(lvb_state_t* st) {
     if (st->event_depth) return;
@@ -201,7 +348,12 @@ static void reap(lvb_state_t* st) {
             if (u) { u->p = NULL; u->dying = 0; }
             unkeep(st, r->wrap); unkeep(st, r->ud);
             while (r->kept) { lvb_kept_t* k = r->kept; r->kept = k->next; unkeep(st, k->idx); mcs_mem_realloc(st->vm, k, sizeof *k, 0); }
-            for (lvb_cb_t* c = st->cbs, *nx; c; c = nx) { nx = c->next; if (c->kind == CB_EVENT && c->target == r->p) cb_zombify(st, c); }
+            for (lvb_cb_t* c = st->cbs, *nx; c; c = nx) {
+                nx = c->next;
+                /* observers / messages bound to the object were removed by LVGL with it */
+                if ((c->kind == CB_EVENT || c->kind == CB_OBSERVER || c->kind == CB_MSGOBJ) && c->target == r->p) cb_zombify(st, c);
+            }
+            slots_drop_obj(st, r->p);
             r->p = TOMB; st->used--;
         }
     }
@@ -210,6 +362,7 @@ static void reap(lvb_state_t* st) {
 #define REAP(st) do { if ((st) && ((st)->has_dying || (st)->zombies)) reap(st); } while (0)
 
 static void on_obj_delete(lv_event_t* e);
+static int lvb_dead_timer(uint16_t cls, void* p);   /* after the generated class ids */
 
 /* ---------------------------------------------------------------- class helpers */
 static mcs_value_t lvb_ret_ptr(mcs_vm_t* vm, void* p, uint16_t cls);
@@ -238,6 +391,7 @@ static const char* const lvb_class_names[];
 static void* lvb_arg_ptr(mcs_vm_t* vm, mcs_value_t v, uint16_t cls, int nullable) {
     lvb_state_t* st = ST(vm);
     REAP(st);
+    if (st && LVB_REPORT_DUE(st)) lvb_report_foreign(vm, st);
     if (mcs_is_null(v)) {
         if (!nullable) mcs_raise(vm, "ArgumentNullException", "%s must not be null", lvb_class_names[cls]);
         return NULL;
@@ -247,6 +401,8 @@ static void* lvb_arg_ptr(mcs_vm_t* vm, mcs_value_t v, uint16_t cls, int nullable
         mcs_raise(vm, "InvalidCastException", "%s expected, got %s", lvb_class_names[cls], u ? lvb_class_names[u->cls] : "a non-LVGL value");
         return NULL;
     }
+    /* LVGL frees a timer itself once its repeat count runs out: never hand that on */
+    if (u->p && lvb_dead_timer(u->cls, u->p)) u->p = NULL;
     if (!u->p || (u->dying && u->p != st->del_target)) {
         mcs_raise(vm, "ObjectDisposedException", "%s was deleted", lvb_class_names[cls]);
         return NULL;
@@ -322,6 +478,21 @@ static const char* lvb_arg_path(mcs_vm_t* vm, mcs_value_t v) { return lvb_path(l
 static void* lvb_arg_src(mcs_vm_t* vm, mcs_value_t v) {
     void* p = lvb_arg_voidp(vm, v);
     return mcs_is_string(v) ? (void*)lvb_path((const char*)p) : p;
+}
+/* An image source LVGL keeps as a bare pointer (style bg/arc image, image-button parts):
+ * a path gets the drive letter and lives in a slot of `owner` - the C# string could be
+ * collected while LVGL still draws from it. Descriptors / null pass through. */
+#if defined(__GNUC__)
+__attribute__((unused))
+#endif
+static void* lvb_arg_src_kept(mcs_vm_t* vm, mcs_value_t v, const void* owner, int kind, const void* key) {
+    void* p = lvb_arg_src(vm, v);
+    if (!p || !mcs_is_string(v)) return p;
+    size_t n = strlen((const char*)p) + 1u;
+    char* b = (char*)slot_block(vm, kind, owner, key, n, 1);
+    if (!b) return NULL;
+    memcpy(b, p, n);
+    return b;
 }
 
 /* a C string kept alive for as long as the object exists (lv_label_set_text_static...) */
@@ -409,6 +580,7 @@ static void on_obj_delete(lv_event_t* e) {
     r->dying = 1; st->has_dying = 1;
     lvb_ud_t* u = ud_of(kept(st, r->wrap));
     if (u) u->dying = 1;
+    if (lvb_foreign(st)) return;   /* the owner may be changing the callback list right now */
     /* animations of this object run through our exec callback: stop them */
     for (lvb_cb_t* c = st->cbs, *nx; c; c = nx) {
         nx = c->next;
@@ -427,7 +599,7 @@ static void lvb_ctor(mcs_vm_t* vm, mcs_value_t self, size_t size, uint16_t cls, 
     lvb_own_t* o = (lvb_own_t*)LVB_MALLOC(sizeof(lvb_own_t) + size + 8u);
     if (!o) { mcs_raise(vm, "OutOfMemoryException", "%s", lvb_class_names[cls]); return; }
     memset(o, 0, sizeof(lvb_own_t) + size + 8u);
-    o->size = size;
+    o->size = size; o->cls = cls;
     u->owned = 1; u->retained = (uint8_t)(retain && st);
     u->p = (void*)(((uintptr_t)(o + 1) + 7u) & ~(uintptr_t)7u);
     if (u->retained) { o->next = st->owned; st->owned = o; }
@@ -492,7 +664,9 @@ static void cb_call(lvb_state_t* st, int fn_idx, int argc, mcs_value_t* argv) {
     st->event_depth++;
     mcs_result_t r = mcs_call_value(vm, f, argc, argv, &res);
     st->event_depth--;
-    if (r != MCS_OK && !mcs_running(vm)) mcs_fail(vm, r, "%s", mcs_last_error(vm));
+    /* outside a running script mcs_call_value already reported an uncaught exception or
+     * an abort (and stored it as the last error): only report what it did not */
+    if (r != MCS_OK && !mcs_running(vm) && r != MCS_ERR_RUNTIME && r != MCS_ERR_ABORTED) mcs_fail(vm, r, "%s", mcs_last_error(vm));
 }
 /* a short-lived wrapper (lv_event_t*, a running lv_anim_t*) disposed after the call */
 static void tmp_dispose(mcs_value_t w) { lvb_ud_t* u = ud_of(w); if (u) u->p = NULL; }
@@ -502,7 +676,7 @@ static void event_tramp(lv_event_t* e) {
     if (!c || c->magic != LVB_MAGIC) return;
     lvb_state_t* st = c->st;
     mcs_vm_t* vm = st->vm;
-    if (st->closing || mcs_has_exception(vm)) return;
+    if (lvb_foreign(st) || st->closing || mcs_has_exception(vm)) return;
     void* prev = st->del_target;
     if (lv_event_get_code(e) == LV_EVENT_DELETE) st->del_target = (void*)lv_event_get_target(e);
     mcs_value_t ev = new_wrapper(vm, e, LVB_C_lv_event_t);
@@ -634,8 +808,12 @@ static mcs_value_t lvo_lv_obj_get_user_data(mcs_vm_t* vm, mcs_value_t self, int 
 /* ---- timers */
 static void timer_tramp(lv_timer_t* t) {
     lvb_cb_t* c = (lvb_cb_t*)LVB_TIMER_UD(t);
-    if (!c || c->magic != LVB_MAGIC) return;
-    mcs_value_t w = new_wrapper(c->st->vm, t, LVB_C_lv_timer_t);
+    if (!c || c->magic != LVB_MAGIC || lvb_foreign(c->st)) return;
+    /* the wrapper lv_timer_create returned (c->var): `t == myTimer` holds in the callback
+     * and a tick allocates nothing */
+    mcs_value_t w = kept(c->st, c->var);
+    lvb_ud_t* u = ud_of(w);
+    if (!u || u->p != t) w = new_wrapper(c->st->vm, t, LVB_C_lv_timer_t);
     mcs_push_root(c->st->vm, w);
     cb_call(c->st, c->fn, 1, &w);
     mcs_pop_root(c->st->vm, 1);
@@ -644,9 +822,18 @@ static lvb_cb_t* timer_rec(lvb_state_t* st, lv_timer_t* t) {
     for (lvb_cb_t* c = st->cbs; c; c = c->next) if (c->kind == CB_TIMER && c->handle == t) return c;
     return NULL;
 }
-static int timer_alive(lv_timer_t* t) {
+static int timer_listed(lv_timer_t* t) {   /* caller holds MCS_LVGL_LOCK */
     for (lv_timer_t* x = lv_timer_get_next(NULL); x; x = lv_timer_get_next(x)) if (x == t) return 1;
     return 0;
+}
+static int timer_alive(lv_timer_t* t) {
+    MCS_LVGL_LOCK();
+    int alive = timer_listed(t);
+    MCS_LVGL_UNLOCK();
+    return alive;
+}
+static int lvb_dead_timer(uint16_t cls, void* p) {
+    return lvb_canon(cls) == lvb_canon(LVB_C_lv_timer_t) && !timer_alive((lv_timer_t*)p);
 }
 static mcs_value_t lvo_lv_timer_create(mcs_vm_t* vm, mcs_value_t self, int argc, mcs_value_t* argv) {
     (void)self; (void)argc;
@@ -666,14 +853,21 @@ static mcs_value_t lvo_lv_timer_create(mcs_vm_t* vm, mcs_value_t self, int argc,
     MCS_LVGL_UNLOCK();
     if (!t) { cb_zombify(st, c); mcs_raise(vm, "OutOfMemoryException", "lv_timer_create"); return mcs_null(); }
     c->handle = t;
-    return lvb_ret_ptr(vm, t, LVB_C_lv_timer_t);
+    mcs_value_t w = lvb_ret_ptr(vm, t, LVB_C_lv_timer_t);
+    if (!mcs_is_null(w)) c->var = keep(st, w);
+    return w;
 }
 static mcs_value_t lvo_lv_timer_delete(mcs_vm_t* vm, mcs_value_t self, int argc, mcs_value_t* argv) {
     (void)self; (void)argc;
     lvb_state_t* st = ST(vm);
     lvb_ud_t* u = ud_of(argv[0]);
+    void* raw = u ? u->p : NULL;
     lv_timer_t* t = (lv_timer_t*)lvb_arg_ptr(vm, argv[0], LVB_C_lv_timer_t, 0);
-    if (!t) return mcs_null();
+    if (!t) {   /* finished (LVGL freed it): forget our record too */
+        lvb_cb_t* dead = raw ? timer_rec(st, (lv_timer_t*)raw) : NULL;
+        if (dead) cb_zombify(st, dead);
+        return mcs_null();
+    }
     lvb_cb_t* c = timer_rec(st, t);
     if (!timer_alive(t)) { if (c) cb_zombify(st, c); mcs_raise(vm, "ObjectDisposedException", "lv_timer_t was deleted"); return mcs_null(); }
     MCS_LVGL_LOCK();
@@ -714,7 +908,7 @@ static mcs_value_t lvo_lv_timer_set_user_data(mcs_vm_t* vm, mcs_value_t self, in
 /* ---- lv_async_call(cb, user_data) */
 static void async_tramp(void* p) {
     lvb_cb_t* c = (lvb_cb_t*)p;
-    if (!c || c->magic != LVB_MAGIC) return;
+    if (!c || c->magic != LVB_MAGIC || lvb_foreign(c->st)) return;
     mcs_value_t a = kept(c->st, c->ud);
     cb_call(c->st, c->fn, 1, &a);
     if (c->magic == LVB_MAGIC) cb_zombify(c->st, c);
@@ -745,7 +939,7 @@ static lvb_cb_t* anim_rec(mcs_vm_t* vm, lv_anim_t* a) {
 }
 static void anim_exec_tramp(lv_anim_t* a, int32_t v) {
     lvb_cb_t* c = (lvb_cb_t*)a->user_data;
-    if (!c || c->magic != LVB_MAGIC) return;
+    if (!c || c->magic != LVB_MAGIC || lvb_foreign(c->st)) return;
     lvb_ud_t* vu = ud_of(kept(c->st, c->var));
     if (vu && vu->dying) return;       /* the animated object is being deleted */
     if (c->custom) {   /* lv_anim_set_custom_exec_cb: (anim, value) */
@@ -762,7 +956,7 @@ static void anim_exec_tramp(lv_anim_t* a, int32_t v) {
 }
 static void anim_ready_tramp(lv_anim_t* a) {
     lvb_cb_t* c = (lvb_cb_t*)a->user_data;
-    if (!c || c->magic != LVB_MAGIC || c->ready < 0) return;
+    if (!c || c->magic != LVB_MAGIC || c->ready < 0 || lvb_foreign(c->st)) return;
     mcs_value_t w = new_wrapper(c->st->vm, a, LVB_C_lv_anim_t);
     mcs_push_root(c->st->vm, w);
     cb_call(c->st, c->ready, 1, &w);
@@ -771,7 +965,7 @@ static void anim_ready_tramp(lv_anim_t* a) {
 }
 static void anim_start_tramp(lv_anim_t* a) {
     lvb_cb_t* c = (lvb_cb_t*)a->user_data;
-    if (!c || c->magic != LVB_MAGIC || c->start < 0) return;
+    if (!c || c->magic != LVB_MAGIC || c->start < 0 || lvb_foreign(c->st)) return;
     mcs_value_t w = new_wrapper(c->st->vm, a, LVB_C_lv_anim_t);
     mcs_push_root(c->st->vm, w);
     cb_call(c->st, c->start, 1, &w);
@@ -850,21 +1044,15 @@ static mcs_value_t lvo_lv_anim_delete(mcs_vm_t* vm, mcs_value_t self, int argc, 
         mcs_value_t v = kept(st, c->var);
         if (!mcs_is_null(argv[0]) && !same_ptr(v, argv[0]) && !(v.type == argv[0].type && v.as.o == argv[0].as.o)) continue;
         if (!mcs_is_null(argv[1]) && !(kept(st, c->fn).as.o == argv[1].as.o)) continue;
-        if (LVB_ANIM_DELETE(c, NULL)) n++;
+        MCS_LVGL_LOCK();
+        bool gone = LVB_ANIM_DELETE(c, NULL);
+        MCS_LVGL_UNLOCK();
+        if (gone) n++;
     }
     return mcs_bool(n > 0);
 }
 
-/* ---- arrays LVGL keeps pointing to: copied into storage owned by the object */
-static void* own_block(mcs_vm_t* vm, size_t size) {
-    lvb_state_t* st = ST(vm);
-    lvb_own_t* b = (lvb_own_t*)LVB_MALLOC(sizeof(lvb_own_t) + size + 8u);
-    if (!b) { mcs_raise(vm, "OutOfMemoryException", "LVGL array"); return NULL; }
-    memset(b, 0, sizeof(lvb_own_t) + size + 8u);
-    b->size = size;
-    b->next = st->owned; st->owned = b;   /* LVGL keeps the pointer: freed when the VM closes */
-    return (void*)(((uintptr_t)(b + 1) + 7u) & ~(uintptr_t)7u);
-}
+/* ---- arrays LVGL keeps pointing to: copied into slots owned by the object (slot_block) */
 #if LVGL_VERSION_MAJOR >= 9
 typedef lv_point_precise_t lvb_line_point_t;
 #define LVB_C_LINE_POINT LVB_C_lv_point_precise_t
@@ -884,25 +1072,28 @@ static mcs_value_t lvo_lv_line_set_points(mcs_vm_t* vm, mcs_value_t self, int ar
     uint32_t len = mcs_len(argv[1]);
     int pairs = len && mcs_is_number(mcs_index(argv[1], 0));
     if (n < 0 || (uint32_t)n > (pairs ? len / 2u : len)) { mcs_raise(vm, "ArgumentOutOfRangeException", "point count"); return mcs_null(); }
-    lvb_line_point_t* pts = (lvb_line_point_t*)own_block(vm, (size_t)(n ? n : 1) * sizeof *pts);
+    lvb_line_point_t* pts = (lvb_line_point_t*)slot_block(vm, SL_LINE, obj, NULL, (size_t)(n ? n : 1) * sizeof *pts, 8);
     if (!pts) return mcs_null();
     for (mcs_int_t i = 0; i < n; i++) {
         if (pairs) { pts[i].x = (int32_t)mcs_to_int(vm, mcs_index(argv[1], (uint32_t)(2 * i))); pts[i].y = (int32_t)mcs_to_int(vm, mcs_index(argv[1], (uint32_t)(2 * i + 1))); }
         else lvb_arg_struct(vm, mcs_index(argv[1], (uint32_t)i), LVB_C_LINE_POINT, &pts[i], sizeof pts[i]);
     }
     if (mcs_has_exception(vm)) return mcs_null();
+    MCS_LVGL_LOCK();
     lv_line_set_points(obj, pts, (uint32_t)n);
+    MCS_LVGL_UNLOCK();
     return mcs_null();
 }
-/* button-matrix / keyboard maps: string[] ending with "" (as in C); copied */
-static const char** copy_map(mcs_vm_t* vm, mcs_value_t arr) {
+/* button-matrix / keyboard maps: string[] ending with "" (as in C); copied into the
+ * object's slot `key` (one per keyboard mode) */
+static const char** copy_map(mcs_vm_t* vm, const void* obj, const void* key, mcs_value_t arr) {
     int k = mcs_obj_kind(arr);
     if (k != MCS_O_ARRAY && k != MCS_O_LIST) { mcs_raise(vm, "ArgumentException", "map: string[] expected (\"\\n\" starts a row, \"\" ends it)"); return NULL; }
     uint32_t n = mcs_len(arr);
     size_t bytes = (n + 2u) * sizeof(char*) + 1u;
     for (uint32_t i = 0; i < n; i++) bytes += strlen(mcs_to_cstr(vm, mcs_index(arr, i))) + 1u;
     if (mcs_has_exception(vm)) return NULL;
-    char** m = (char**)own_block(vm, bytes);
+    char** m = (char**)slot_block(vm, SL_MAP, obj, key, bytes, 8);
     if (!m) return NULL;
     char* text = (char*)(m + n + 2u);
     uint32_t i = 0;
@@ -912,12 +1103,12 @@ static const char** copy_map(mcs_vm_t* vm, mcs_value_t arr) {
     return (const char**)m;
 }
 #define CTRL_T_V9 lv_buttonmatrix_ctrl_t
-static void* copy_ctrl(mcs_vm_t* vm, mcs_value_t arr, size_t elem) {
+static void* copy_ctrl(mcs_vm_t* vm, const void* obj, const void* key, mcs_value_t arr, size_t elem) {
     if (mcs_is_null(arr)) return NULL;
     int k = mcs_obj_kind(arr);
     if (k != MCS_O_ARRAY && k != MCS_O_LIST) { mcs_raise(vm, "ArgumentException", "ctrl map: int[] expected"); return NULL; }
     uint32_t n = mcs_len(arr);
-    uint8_t* m = (uint8_t*)own_block(vm, (n ? n : 1u) * elem);
+    uint8_t* m = (uint8_t*)slot_block(vm, SL_CTRL, obj, key, (n ? n : 1u) * elem, 8);
     if (!m) return NULL;
     for (uint32_t i = 0; i < n; i++) {
         uint32_t v = (uint32_t)mcs_to_int(vm, mcs_index(arr, i));
@@ -930,9 +1121,9 @@ static mcs_value_t lvo_##NAME(mcs_vm_t* vm, mcs_value_t self, int argc, mcs_valu
     (void)self; (void)argc; \
     lv_obj_t* obj = (lv_obj_t*)lvb_arg_ptr(vm, argv[0], LVB_C_lv_obj_t, 0); \
     if (!obj) return mcs_null(); \
-    const char** m = copy_map(vm, argv[1]); \
+    const char** m = copy_map(vm, obj, NULL, argv[1]); \
     if (!m) return mcs_null(); \
-    FN; return mcs_null(); }
+    MCS_LVGL_LOCK(); FN; MCS_LVGL_UNLOCK(); return mcs_null(); }
 #if LVGL_VERSION_MAJOR >= 9
 #if LV_USE_BUTTONMATRIX
 MAP_SETTER(lv_buttonmatrix_set_map, lv_buttonmatrix_set_map(obj, m))
@@ -944,11 +1135,14 @@ static mcs_value_t lvo_lv_keyboard_set_map(mcs_vm_t* vm, mcs_value_t self, int a
     lv_obj_t* obj = (lv_obj_t*)lvb_arg_ptr(vm, argv[0], LVB_C_lv_obj_t, 0);
     lv_keyboard_mode_t mode = (lv_keyboard_mode_t)mcs_to_int(vm, argv[1]);
     if (!obj || mcs_has_exception(vm)) return mcs_null();
-    const char** m = copy_map(vm, argv[2]);
+    const void* key = (const void*)((uintptr_t)mode + 1u);   /* never NULL: that is the plain matrix map */
+    const char** m = copy_map(vm, obj, key, argv[2]);
     if (!m) return mcs_null();
-    const lv_buttonmatrix_ctrl_t* ctrl = (const lv_buttonmatrix_ctrl_t*)copy_ctrl(vm, argv[3], sizeof(lv_buttonmatrix_ctrl_t));
+    const lv_buttonmatrix_ctrl_t* ctrl = (const lv_buttonmatrix_ctrl_t*)copy_ctrl(vm, obj, key, argv[3], sizeof(lv_buttonmatrix_ctrl_t));
     if (mcs_has_exception(vm)) return mcs_null();
+    MCS_LVGL_LOCK();
     lv_keyboard_set_map(obj, mode, m, ctrl);
+    MCS_LVGL_UNLOCK();
     return mcs_null();
 }
 #endif
@@ -962,11 +1156,14 @@ static mcs_value_t lvo_lv_keyboard_set_map(mcs_vm_t* vm, mcs_value_t self, int a
     lv_obj_t* obj = (lv_obj_t*)lvb_arg_ptr(vm, argv[0], LVB_C_lv_obj_t, 0);
     lv_keyboard_mode_t mode = (lv_keyboard_mode_t)mcs_to_int(vm, argv[1]);
     if (!obj || mcs_has_exception(vm)) return mcs_null();
-    const char** m = copy_map(vm, argv[2]);
+    const void* key = (const void*)((uintptr_t)mode + 1u);   /* never NULL: that is the plain matrix map */
+    const char** m = copy_map(vm, obj, key, argv[2]);
     if (!m) return mcs_null();
-    const lv_btnmatrix_ctrl_t* ctrl = (const lv_btnmatrix_ctrl_t*)copy_ctrl(vm, argv[3], sizeof(lv_btnmatrix_ctrl_t));
+    const lv_btnmatrix_ctrl_t* ctrl = (const lv_btnmatrix_ctrl_t*)copy_ctrl(vm, obj, key, argv[3], sizeof(lv_btnmatrix_ctrl_t));
     if (mcs_has_exception(vm)) return mcs_null();
+    MCS_LVGL_LOCK();
     lv_keyboard_set_map(obj, mode, m, ctrl);
+    MCS_LVGL_UNLOCK();
     return mcs_null();
 }
 #endif
@@ -984,9 +1181,11 @@ static mcs_value_t lvo_btnm_set_ctrl_map(mcs_vm_t* vm, mcs_value_t self, int arg
     (void)self; (void)argc;
     lv_obj_t* obj = (lv_obj_t*)lvb_arg_ptr(vm, argv[0], LVB_C_lv_obj_t, 0);
     if (!obj) return mcs_null();
-    const lvb_btnm_ctrl_t* ctrl = (const lvb_btnm_ctrl_t*)copy_ctrl(vm, argv[1], sizeof(lvb_btnm_ctrl_t));
+    const lvb_btnm_ctrl_t* ctrl = (const lvb_btnm_ctrl_t*)copy_ctrl(vm, obj, NULL, argv[1], sizeof(lvb_btnm_ctrl_t));
     if (!ctrl || mcs_has_exception(vm)) return mcs_null();
+    MCS_LVGL_LOCK();
     LVB_BTNM_SET_CTRL(obj, ctrl);   /* copied by LVGL */
+    MCS_LVGL_UNLOCK();
     return mcs_null();
 }
 #define LVB_HAS_BTNM 1
@@ -1001,6 +1200,15 @@ static mcs_value_t lvo_btnm_set_ctrl_map(mcs_vm_t* vm, mcs_value_t self, int arg
 #if defined(__GNUC__)
 #pragma GCC diagnostic pop
 #endif
+
+/* lv_timer_handler() from C# (the templates' `while (true) { lv_timer_handler(); ... }`):
+ * the binding's service - locked, never from inside one of our own callbacks (LVGL is
+ * not reentrant; a handler in a click handler used to recurse into the event), and it
+ * releases files the shell asked for. */
+static mcs_value_t lvo_lv_timer_handler(mcs_vm_t* vm, mcs_value_t self, int argc, mcs_value_t* argv) {
+    (void)self; (void)argc; (void)argv;
+    return mcs_int((mcs_int_t)mcs_lvgl_poll(vm));
+}
 
 static const mcs_reg_t lvb_override_fns[] = {   /* sorted */
     MCS_FN("lv_anim_del", lvo_lv_anim_delete, 2),
@@ -1047,6 +1255,7 @@ static const mcs_reg_t lvb_override_fns[] = {   /* sorted */
     MCS_FN("lv_timer_del", lvo_lv_timer_delete, 1),
     MCS_FN("lv_timer_delete", lvo_lv_timer_delete, 1),
     MCS_FN("lv_timer_get_user_data", lvo_lv_timer_get_user_data, 1),
+    MCS_FN("lv_timer_handler", lvo_lv_timer_handler, 0),
     MCS_FN("lv_timer_set_cb", lvo_lv_timer_set_cb, 2),
     MCS_FN("lv_timer_set_user_data", lvo_lv_timer_set_user_data, 2),
     MCS_REG_END
@@ -1059,6 +1268,7 @@ static lv_fs_drv_t g_fs_drv;
 static int g_fs_registered;
 static void* fs_open(lv_fs_drv_t* drv, const char* path, lv_fs_mode_t mode) {
     (void)drv;
+    if (!g_fs_vfs) return NULL;
     mcs_vfs_file_t* f = (mcs_vfs_file_t*)LVB_MALLOC(sizeof *f);
     if (!f) return NULL;
     int fl = (mode & LV_FS_MODE_WR) ? ((mode & LV_FS_MODE_RD) ? (MCS_VFS_UPDATE | MCS_VFS_CREATE) : MCS_VFS_WRITE) : MCS_VFS_READ;
@@ -1097,6 +1307,7 @@ static int fs_list_cb(void* ud, const char* name, const mcs_vfs_stat_t* st) {
 }
 static void* fs_dir_open(lv_fs_drv_t* drv, const char* path) {
     (void)drv; mcs_vfs_stat_t s;
+    if (!g_fs_vfs) return NULL;
     if (mcs_vfs_stat(g_fs_vfs, path, &s) != 0 || !s.is_dir) return NULL;
     fs_dir_t* d = (fs_dir_t*)LVB_MALLOC(sizeof *d);
     if (!d) return NULL;
@@ -1107,6 +1318,7 @@ static lv_fs_res_t fs_dir_read_n(void* dp, char* fn, uint32_t cap) {
     fs_dir_t* d = (fs_dir_t*)dp;
     fs_list_t l = { d->index, 0, fn, cap, 0 };
     fn[0] = 0;
+    if (!g_fs_vfs) return LV_FS_RES_FS_ERR;   /* its file system went away while it was open */
     if (mcs_vfs_list(g_fs_vfs, d->path, fs_list_cb, &l) < 0) return LV_FS_RES_FS_ERR;
     if (l.found) d->index++;
     return LV_FS_RES_OK;
@@ -1138,6 +1350,14 @@ bool mcs_lvgl_fs_register(void* vfs, char letter) {
 #endif
 }
 
+void mcs_lvgl_fs_unregister(void* vfs) {
+#if MCS_ENABLE_FS
+    if (vfs && g_fs_vfs == (mcs_vfs_t*)vfs) g_fs_vfs = NULL;
+#else
+    (void)vfs;
+#endif
+}
+
 /* Image sources, font and file paths: "/x.png" means "M:/x.png" (the VFS drive) */
 static mcs_value_t lvg_LV_FS_LETTER(mcs_vm_t* vm, mcs_value_t self, int argc, mcs_value_t* argv) {
     (void)self; (void)argc; (void)argv; char s[2] = { (char)MCS_LVGL_FS_LETTER, 0 }; return mcs_string(vm, s);
@@ -1156,12 +1376,50 @@ static const mcs_rom_globals_t lvb_rom_main = {
 static const mcs_rom_globals_t lvb_rom_extra = {
     lvb_extra_fns, (uint32_t)(sizeof lvb_extra_fns / sizeof lvb_extra_fns[0] - 1u), NULL, 0, NULL, 0 };
 
+/* ---------------------------------------------------------------- file release
+ * LVGL's image cache keeps decoded images - and for several decoders the file - open
+ * after the image is gone from the screen. The shell asks for them before it deletes,
+ * renames or replaces a file. Only the task that owns LVGL may touch the cache, so
+ * another task posts a request and waits until the owner's next LVGL service point. */
+static volatile uint32_t g_release_req, g_release_done;
+static volatile int g_lvgl_up;         /* a VM opened the binding: the firmware did lv_init() */
+static void release_now(void) {
+    MCS_LVGL_LOCK();
+    LVB_IMAGE_CACHE_DROP();
+    MCS_LVGL_UNLOCK();
+}
+static void release_service(void) {
+    uint32_t want = g_release_req;
+    if (want != g_release_done) { release_now(); g_release_done = want; }
+}
+void mcs_lvgl_release_files(void) {
+    if (!g_lvgl_up) return;
+#if MCS_ENABLE_THREADS
+    uintptr_t owner = g_owner;
+    if (owner && owner != mcs_os_thread_id()) {
+        uint32_t want = g_release_req + 1u;
+        g_release_req = want;
+        uint32_t t0 = mcs_os_ticks();
+        /* the owner services it within a few ms; a callback stuck in native code must
+         * not hang the shell, so give up after a while (the operation may then fail) */
+        while ((int32_t)(g_release_done - want) < 0 && g_owner == owner && (uint32_t)(mcs_os_ticks() - t0) < 500u)
+            mcs_os_sleep(2);
+        if (g_owner == owner) return;
+        /* the application ended meanwhile: nobody else uses LVGL now */
+    }
+#endif
+    release_now();
+}
+
+bool mcs_lvgl_in_callback(mcs_vm_t* vm) {
+    lvb_state_t* st = vm ? ST(vm) : NULL;
+    return st && st->event_depth > 0;
+}
+
 #if MCS_LVGL_AUTO_HANDLER
 static int lvb_idle(mcs_vm_t* vm, void* ud) {
     lvb_state_t* st = (lvb_state_t*)ud;
-    MCS_LVGL_LOCK();
-    lv_timer_handler();
-    MCS_LVGL_UNLOCK();
+    mcs_lvgl_poll(vm);
     if (mcs_has_exception(vm)) return 1;
     return st->prev_idle ? st->prev_idle(vm, st->prev_idle_ud) : 0;
 }
@@ -1184,8 +1442,23 @@ bool mcs_lvgl_open_lib(mcs_vm_t* vm) {
     mcs_register_rom_globals(vm, &lvb_rom_main);
     mcs_register_rom_globals(vm, &lvb_rom_extra);
     st->initial_screen = LVB_SCREEN_ACTIVE();
+    st->owner = LVB_SELF();
+    g_owner = st->owner;
+    g_lvgl_up = 1;
+#if MCS_ENABLE_THREADS && MCS_LVGL_THREAD_GUARD
+    if (!g_probe) { MCS_LVGL_LOCK(); g_probe = lv_timer_create(probe_tramp, 20, NULL); MCS_LVGL_UNLOCK(); }
+#endif
 #if MCS_ENABLE_FS
-    if (MCS_LVGL_FS_LETTER && mcs_get_ext(vm, MCS_EXT_VFS)) mcs_lvgl_fs_register(mcs_get_ext(vm, MCS_EXT_VFS), MCS_LVGL_FS_LETTER);
+    if (MCS_LVGL_FS_LETTER && mcs_get_ext(vm, MCS_EXT_VFS)) {
+        void* fsv = mcs_get_ext(vm, MCS_EXT_VFS);
+#if MCS_ENABLE_THREADS
+        /* A worker's VFS is a copy on its stack, gone when the task ends while LVGL (its
+         * image cache, the firmware's own images) keeps using the drive: serve the drive
+         * from the shared, locked file system the copy was made from. */
+        if (mcs_threads_vfs()) fsv = mcs_threads_vfs();
+#endif
+        mcs_lvgl_fs_register(fsv, MCS_LVGL_FS_LETTER);
+    }
 #endif
 #if MCS_LVGL_AUTO_HANDLER
     st->prev_idle = mcs_get_idle(vm, &st->prev_idle_ud);
@@ -1204,7 +1477,7 @@ void mcs_lvgl_close_lib(mcs_vm_t* vm) {
     for (lvb_cb_t* c = st->cbs, *nx; c; c = nx) {
         nx = c->next;
         if (c->kind == CB_EVENT && c->target && lv_obj_is_valid((lv_obj_t*)c->target)) remove_one_event((lv_obj_t*)c->target, c);
-        else if (c->kind == CB_TIMER && timer_alive((lv_timer_t*)c->handle)) LVB_TIMER_DELETE((lv_timer_t*)c->handle);
+        else if (c->kind == CB_TIMER && timer_listed((lv_timer_t*)c->handle)) LVB_TIMER_DELETE((lv_timer_t*)c->handle);
         else if (c->kind == CB_ANIM) LVB_ANIM_DELETE(c, NULL);
 #if MCS_LV_VER >= 80300
         else if (c->kind == CB_ASYNC) lv_async_call_cancel(async_tramp, c);
@@ -1212,10 +1485,6 @@ void mcs_lvgl_close_lib(mcs_vm_t* vm) {
         else if (c->kind == CB_ASYNC) c->magic = LVB_DEAD;   /* cannot cancel: the dead record is kept for LVGL */
 #endif
     }
-#if MCS_LVGL_CLEANUP_ON_CLOSE
-    if (st->initial_screen && lv_obj_is_valid(st->initial_screen) && LVB_SCREEN_ACTIVE() != st->initial_screen)
-        LVB_SCREEN_LOAD(st->initial_screen);
-#endif
     for (uint32_t i = 0; i < st->cap; i++) {
         lvb_objrec_t* r = &st->objs[i];
         if (!r->p || r->p == TOMB || r->dying) continue;
@@ -1227,16 +1496,51 @@ void mcs_lvgl_close_lib(mcs_vm_t* vm) {
         while (lv_obj_remove_event_cb(o, on_obj_delete)) { }
 #endif
     }
+    int changed = 0;
 #if MCS_LVGL_CLEANUP_ON_CLOSE
+    changed = st->initial_screen && LVB_SCREEN_ACTIVE() != st->initial_screen;
+    if (changed && lv_obj_is_valid(st->initial_screen)) LVB_SCREEN_LOAD(st->initial_screen);
     /* delete the screens / widgets the scripts created (parents delete their children) */
     for (uint32_t i = 0; i < st->cap; i++) {
         lvb_objrec_t* r = &st->objs[i];
         if (!r->p || r->p == TOMB || !r->created) continue;
         lv_obj_t* o = (lv_obj_t*)r->p;
-        if (lv_obj_is_valid(o) && o != st->initial_screen) LVB_OBJ_DELETE(o);
+        if (lv_obj_is_valid(o) && o != st->initial_screen) { LVB_OBJ_DELETE(o); changed = 1; }
     }
 #endif
+    /* Objects that outlive the VM (the screen that was active at open, firmware widgets)
+     * may still have this VM's styles added: their storage is freed below and LVGL would
+     * draw from it. Mark the survivors once (lv_obj_is_valid walks the whole tree), then
+     * take our styles off them. */
+    int survivors = 0;
+    for (uint32_t i = 0; i < st->cap; i++) {
+        lvb_objrec_t* r = &st->objs[i];
+        if (!r->p || r->p == TOMB) continue;
+        r->dying = !lv_obj_is_valid((lv_obj_t*)r->p);
+        survivors += !r->dying;
+    }
+    for (lvb_own_t* o = survivors ? st->owned : NULL; o; o = o->next) {
+        if (lvb_canon(o->cls) != lvb_canon(LVB_C_lv_style_t)) continue;
+        lv_style_t* style = (lv_style_t*)LVB_OWN_PAYLOAD(o);
+        for (uint32_t i = 0; i < st->cap; i++) {
+            lvb_objrec_t* r = &st->objs[i];
+            if (r->p && r->p != TOMB && !r->dying) lv_obj_remove_style((lv_obj_t*)r->p, style, LV_PART_ANY | LV_STATE_ANY);
+        }
+        changed = 1;
+    }
+    /* The image cache holds this VM's files open and their decoded pixels: close them
+     * while the file system is still there. Otherwise the files cannot be deleted or
+     * replaced (RAM fs: access denied), a re-uploaded image keeps showing the old one,
+     * and a cache entry closed later uses a VFS that is gone. */
+    LVB_IMAGE_CACHE_DROP();
+#if MCS_ENABLE_FS
+    if (g_fs_vfs == mcs_get_ext(vm, MCS_EXT_VFS)) g_fs_vfs = NULL;
+#endif
+    /* nobody may run lv_timer_handler() once an application task has ended: draw the
+     * cleaned-up screen now rather than leaving the last frame of the closed app */
+    if (changed) lv_refr_now(NULL);
     MCS_LVGL_UNLOCK();
+    if (g_owner == st->owner) g_owner = 0;
     for (uint32_t i = 0; i < st->cap; i++) {
         lvb_objrec_t* r = &st->objs[i];
         if (!r->p || r->p == TOMB) continue;
@@ -1259,7 +1563,12 @@ void mcs_lvgl_close_lib(mcs_vm_t* vm) {
 }
 
 uint32_t mcs_lvgl_poll(mcs_vm_t* vm) {
-    (void)vm;
+    /* From a safepoint or Thread.Sleep inside one of our callbacks: LVGL is in the
+     * middle of an event / timer / redraw and is not reentrant. */
+    if (mcs_lvgl_in_callback(vm)) return 1;
+    lvb_state_t* st = vm ? ST(vm) : NULL;
+    if (st && LVB_REPORT_DUE(st)) lvb_report_foreign(vm, st);
+    release_service();
     MCS_LVGL_LOCK();
     uint32_t r = lv_timer_handler();
     MCS_LVGL_UNLOCK();
@@ -1272,6 +1581,9 @@ uint32_t mcs_lvgl_version(void) { return (uint32_t)MCS_LV_VER; }
 bool mcs_lvgl_open_lib(mcs_vm_t* vm) { (void)vm; return false; }
 void mcs_lvgl_close_lib(mcs_vm_t* vm) { (void)vm; }
 bool mcs_lvgl_fs_register(void* vfs, char letter) { (void)vfs; (void)letter; return false; }
+void mcs_lvgl_fs_unregister(void* vfs) { (void)vfs; }
 uint32_t mcs_lvgl_poll(mcs_vm_t* vm) { (void)vm; return 0; }
+void mcs_lvgl_release_files(void) { }
+bool mcs_lvgl_in_callback(mcs_vm_t* vm) { (void)vm; return false; }
 uint32_t mcs_lvgl_version(void) { return 0; }
 #endif

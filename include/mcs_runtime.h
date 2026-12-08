@@ -92,10 +92,17 @@ typedef struct {
      * capacity and do not grow under either policy. Automatic startup mode
      * accepts partial capacity; insufficient runtime capacity fails cleanly. */
     mcs_heap_policy_t heap_policy;
+    /* Give GUI applications their own VM/task, leaving the shell VM free for
+     * commands. Requires LVGL and OS threads. Display/tick setup stays owned
+     * by the firmware; no other task may run lv_timer_handler. Default:
+     * MCS_LVGL_ASYNC (on with threads + MCS_LVGL_AUTO_HANDLER). */
+    bool async_lvgl;
 } mcs_runtime_cfg_t;
 
+/* never ask for the application task where the build cannot have it (start would fail) */
+#define MCS_RUNTIME_ASYNC_LVGL (MCS_LVGL_ASYNC && MCS_ENABLE_THREADS && MCS_ENABLE_LVGL)
 #define MCS_RUNTIME_DEFAULTS { NULL, 0, NULL, NULL, 0, { NULL, NULL, NULL }, NULL, NULL, NULL, \
-    true, MCS_RUNTIME_REPL, NULL, NULL, 0, true, NULL, NULL, NULL, 0, 0, 0, 0, NULL, 0, 0, NULL, NULL, MCS_RUNTIME_HEAP_POLICY }
+    true, MCS_RUNTIME_REPL, NULL, NULL, 0, true, NULL, NULL, NULL, 0, 0, 0, 0, NULL, 0, 0, NULL, NULL, MCS_RUNTIME_HEAP_POLICY, MCS_RUNTIME_ASYNC_LVGL }
 
 typedef struct {
     mcs_runtime_cfg_t cfg;

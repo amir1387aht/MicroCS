@@ -364,6 +364,38 @@ static int s2_read(void* ctx, int bus, uint8_t* b, size_t n, uint32_t to) {
     return (int)k;
 }
 
+/* ---------------------------------------------------------------- microphone (tone) */
+/* 1 kHz square-ish tone from a 16-entry table, +100 DC like a real PDM mic, exact and repeatable */
+static const int16_t mic_wave[16] = { 0, 3061, 5657, 7391, 8000, 7391, 5657, 3061,
+                                      0, -3061, -5657, -7391, -8000, -7391, -5657, -3061 };
+static int m_open(void* ctx, int mic, const mcs_mic_cfg_t* c) {
+    if (mic != 0) return MCS_HAL_ENOTSUP;
+    SIM->mic_cfg = *c; SIM->mic_on = 1; SIM->mic_pos = 0;
+    logf_(SIM, "[sim] mic%d %d Hz %d ch\n", mic, (int)c->sample_rate, c->channels);
+    return 0;
+}
+static int m_read(void* ctx, int mic, uint8_t* b, size_t n, uint32_t to) {
+    (void)to;
+    if (mic != 0) return MCS_HAL_ENOTSUP;
+    if (!SIM->mic_on) return MCS_HAL_ERR;
+    size_t samples = n / 2;
+    for (size_t i = 0; i < samples; i++) {
+        uint32_t frame = SIM->mic_pos / SIM->mic_cfg.channels;
+        /* 16 table steps per period at 16 kHz = 1 kHz; other rates scale the step */
+        uint32_t idx = (uint32_t)((uint64_t)frame * 16000u / SIM->mic_cfg.sample_rate) & 15u;
+        int32_t v = mic_wave[idx] + 100;
+        if (SIM->mic_cfg.channels == 2 && (SIM->mic_pos & 1)) v = -v / 2;   /* right channel differs */
+        b[2 * i] = (uint8_t)(v & 255); b[2 * i + 1] = (uint8_t)((v >> 8) & 255);
+        SIM->mic_pos++;
+    }
+    return (int)(samples * 2);
+}
+static int m_close(void* ctx, int mic) {
+    if (mic != 0) return MCS_HAL_ENOTSUP;
+    SIM->mic_on = 0;
+    return 0;
+}
+
 /* ---------------------------------------------------------------- QSPI NOR flash */
 static int q_open(void* ctx, int bus, uint32_t f) { return bus == 0 ? 0 : MCS_HAL_ENOTSUP; }
 static int q_cmd(void* ctx, int bus, const mcs_qspi_cmd_t* c, const uint8_t* tx, uint8_t* rx, size_t n) {
@@ -599,6 +631,7 @@ void mcs_hal_sim_init(mcs_hal_t* h, mcs_hal_sim_t* s) {
     h->pwm_set = p_set; h->pwm_set16 = p_set16; h->pwm_stop = p_stop;
     h->timer_start = t_start; h->timer_stop = t_stop;
     h->i2s_open = s2_open; h->i2s_write = s2_write; h->i2s_read = s2_read;
+    h->mic_open = m_open; h->mic_read = m_read; h->mic_close = m_close; h->mic_count = 1;
     h->qspi_open = q_open; h->qspi_command = q_cmd;
     h->can_configure = c_configure; h->can_close = c_close; h->can_open = c_open; h->can_send = c_send; h->can_recv = c_recv;
     h->wdt_start = w_start; h->wdt_feed = w_feed;

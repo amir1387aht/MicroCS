@@ -26,7 +26,29 @@ west flash
 ```
 
 Other boards: `rpi_pico`, `nucleo_f429zi`, `native_sim/native/64` (runs on the PC:
-`./build/zephyr/zephyr.exe`). Console on USB instead of a UART:
+`./build/zephyr/zephyr.exe`).
+
+**nRF54LM20 DK (nRF54LM20A)** needs Zephyr 4.2 or newer, the **Seeed XIAO nRF54LM20A** 4.5 - use the 4.5.0 workspace:
+
+```sh
+west init -m https://github.com/amir1387aht/MicroCS --mf ports/zephyr/west-nrf54.yml microcs-ws
+cd microcs-ws && west update && west sdk install -t arm-zephyr-eabi
+west build -b nrf54lm20dk/nrf54lm20a/cpuapp microcs/ports/zephyr/example
+west flash          # add --recover once if the chip is protected
+```
+
+No toolchain at hand? Program `microcs-<version>-nrf54lm20dk.hex` from the
+[latest release](https://github.com/amir1387aht/MicroCS/releases/latest) once with nRF Connect
+Programmer; later releases install from the [Web Flasher](https://amir1387aht.github.io/MicroCS/flash/).
+The **XIAO nRF54LM20A** installs entirely from the Web Flasher (Nordic nRF54 → XIAO nRF54LM20A):
+V1 boards through their on-board SWD debugger (WebUSB), V2 boards (one USB port, no debugger) once
+through any CMSIS-DAP probe on the SWD pads, then over USB -
+[details](../../ports/zephyr/README.md#seeed-studio-xiao-nrf54lm20a).
+
+Pins, ADC/PWM/I2C/SPI/TDM, BLE, power modes and the RRAM layout:
+[ports/zephyr/README.md](../../ports/zephyr/README.md#nrf54lm20a-nrf54lm20-dk).
+
+Console on USB instead of a UART:
 
 ```sh
 west build -b nrf52840dk/nrf52840 microcs/ports/zephyr/example -- \
@@ -42,6 +64,19 @@ Open the board's serial port at 115200 baud (nRF52840 DK: the J-Link VCOM) or
 > var led = new Pin("P0.14", GPIO.Output);    // LED2 on the nRF52840 DK (LED1 is the PWM demo)
 > led.Toggle();
 ```
+
+On the Seeed XIAO nRF54LM20A: `west build -b xiao_nrf54lm20a/nrf54lm20a/cpuapp microcs/ports/zephyr/example`,
+then `Microphone.Open(0, 16000); Console.WriteLine(Microphone.Level(0, 1000));` reads its on-board
+PDM microphone (pass a gain in dB as a 4th argument, -20..20). Its on-board nPM1300 charger and
+LSM6DS3TR-C IMU are MicroCS drivers, not part of the portable HAL: `Charger.Status`,
+`Charger.BatteryVoltage` (`CONFIG_MICROCS_NPM1300_CHARGER=y`, on by default in the example's board
+config) and `Imu.Accel()`, `Imu.Gyro()`, `Imu.Configure(...)` (`CONFIG_MICROCS_IMU=y`) - check
+`Drivers.Has("charger")` / `Drivers.Has("imu")` first, since a build without the option or the
+devicetree node registers neither. Files: 996 KB of RRAM; for the board's 8 MB SPI-NOR flash add
+`-DEXTRA_DTC_OVERLAY_FILE=xiao_nrf54lm20a-extflash.overlay -DEXTRA_CONF_FILE=xiao_nrf54lm20a-extflash.conf`.
+
+On the nRF54LM20 DK: `new Pin("LED0", GPIO.Output)` (P1.22; `"LED0"`..`"LED3"` and
+`"SW0"`..`"SW3"` come from the board's `led0`.. / `sw0`.. aliases on every Zephyr board).
 
 ## 4. Give C# your devices
 
@@ -83,6 +118,10 @@ python3 microcs/tools/mcs_remote.py --port /dev/ttyACM0 put blink.cs /main.cs + 
 |---|---|
 | `I2C.Scan: not supported` (or `I2C.Write: …`) | no `mcs-i2c0` alias and no `i2c0` node enabled — add the alias / `status = "okay"` |
 | files are lost on reset | the board has no `storage_partition`: add one in the overlay (see `boards/rpi_pico.overlay`) |
+| `nrf54lm20dk/...` is an unknown board | Zephyr older than 4.2: use `ports/zephyr/west-nrf54.yml` |
+| nRF54LM20 DK: `west flash` fails with a protection error | `west flash --recover` once (erases the chip) |
+| Web Flasher: "MCUboot serial recovery did not answer" | install the release `.hex` once; close Studio; pick the serial port that shows the MicroCS banner; hold BUTTON 0 while pressing RESET |
+| nRF54LM20 DK: USB console does not enumerate | use the *nRF USB* connector and `overlay-usbd.conf` (the legacy `overlay-usb.conf` stack cannot drive USBHS) |
 | `west: unknown command "build"` | run it inside the workspace (`microcs-ws`) with the venv active |
 
 More: [ports/zephyr/README.md](../../ports/zephyr/README.md).

@@ -65,6 +65,9 @@
 #endif
 //#define MCS_OWN_DTOA             1    /* print doubles with the built-in exact digit generator, not printf (default: 1 on NuttX whose printf stops at 15 digits, else 0) */
 //#define MCS_NUTTX_STACK_RESERVE  16384 /* bytes reserved for nested VM calls on NuttX (best effort; capped at half the task stack) */
+#ifndef MCS_COMPILE_MAX_DEPTH
+#define MCS_COMPILE_MAX_DEPTH     512    /* deepest statement / expression nesting the compiler accepts (deeper: compile error, not a stack overflow) */
+#endif
 //#define MCS_COMPACT_VALUES       1    /* pack values to 4-byte alignment (default: 1 on 32-bit CPUs, 0 on 64-bit) */
 
 /* ================================================================ compiler and bytecode */
@@ -309,6 +312,9 @@
 #ifndef MCS_ENABLE_MCP2515
 #define MCS_ENABLE_MCP2515        MCS_ENABLE_HAL    /* external MCP2515 CAN controller (native CAN is independent) */
 #endif
+#ifndef MCS_ENABLE_MICROPHONE
+#define MCS_ENABLE_MICROPHONE     MCS_ENABLE_HAL    /* C# Microphone (PDM mics, HAL v7) */
+#endif
 #ifndef MCS_ENABLE_SCHED
 #define MCS_ENABLE_SCHED          1    /* job scheduler */
 #endif
@@ -552,7 +558,12 @@
 #define MCS_THREADS_MAX           8    /* threads running C# at the same time */
 #endif
 //#define MCS_THREAD_HEAP         (32 * 1024)    /* C# heap per thread (default 256 KB with POSIX threads, 64 KB on other 64-bit builds) */
-//#define MCS_THREAD_STACK        8192    /* OS stack per thread in bytes (default 12288 on ESP32) */
+//#define MCS_THREAD_STACK        8192    /* OS stack per thread in bytes (default 12288 on ESP32 and NuttX) */
+//#define MCS_APP_THREAD_HEAP     (MCS_THREAD_HEAP * 2)    /* heap of the background GUI application task (async LVGL) */
+//#define MCS_APP_THREAD_STACK    (MCS_THREAD_STACK + 4096)    /* its OS stack (LVGL renders on it) */
+#ifndef MCS_LVGL_ASYNC
+#define MCS_LVGL_ASYNC            (MCS_ENABLE_THREADS && MCS_ENABLE_LVGL && MCS_LVGL_AUTO_HANDLER)    /* runtime default: the LVGL application runs on its own task */
+#endif
 #ifndef MCS_THREAD_SLOTS
 #define MCS_THREAD_SLOTS          256    /* value-stack slots of a thread's VM */
 #endif
@@ -565,6 +576,7 @@
 #ifndef MCS_SCHED_THREADS
 #define MCS_SCHED_THREADS         MCS_ENABLE_THREADS    /* file jobs (jobs.cfg, shell every/after) on OS threads; `main` opts out */
 #endif
+//#define MCS_THREAD_REST_MS      50    /* a busy C# thread blocks one OS tick per this many ms (0 = never; default 0 on POSIX) */
 #ifndef MCS_CHANNELS_MAX
 #define MCS_CHANNELS_MAX          8    /* named Channels shared between threads */
 #endif

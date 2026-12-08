@@ -304,17 +304,29 @@ static int esp_rc(esp_err_t e) {
 static TickType_t ms_ticks(uint32_t ms) { return ms == 0xFFFFFFFFu ? portMAX_DELAY : pdMS_TO_TICKS(ms); }
 #if SOC_I2S_SUPPORTED
 #define MCS_ARDUINO_I2S 1
+/* ESP-IDF 6 dropped SOC_I2S_NUM (i2s_new_channel() rejects a port the chip
+ * lacks) and the i2s_port_t enum (ports are plain ints). */
+#ifdef SOC_I2S_NUM
+#define MCS_ESP_I2S_PORTS ((int)SOC_I2S_NUM)
+#else
+#define MCS_ESP_I2S_PORTS 2
+#endif
+#if ESP_IDF_VERSION_MAJOR >= 6
+#define MCS_ESP_I2S_PORT(b) (b)
+#else
+#define MCS_ESP_I2S_PORT(b) ((i2s_port_t)(b))
+#endif
 static i2s_chan_handle_t g_i2s_tx[2], g_i2s_rx[2];
 static int a_i2s_close(void*, int bus) {
-    if (bus < 0 || bus >= (int)SOC_I2S_NUM || bus > 1) return MCS_HAL_ENOTSUP;
+    if (bus < 0 || bus >= MCS_ESP_I2S_PORTS || bus > 1) return MCS_HAL_ENOTSUP;
     if (g_i2s_tx[bus]) { i2s_channel_disable(g_i2s_tx[bus]); i2s_del_channel(g_i2s_tx[bus]); g_i2s_tx[bus] = NULL; }
     if (g_i2s_rx[bus]) { i2s_channel_disable(g_i2s_rx[bus]); i2s_del_channel(g_i2s_rx[bus]); g_i2s_rx[bus] = NULL; }
     return 0;
 }
 static int a_i2s_open(void* ctx, int bus, const mcs_i2s_cfg_t* c) {
-    if (bus < 0 || bus >= (int)SOC_I2S_NUM || bus > 1 || g_i2s_pins[bus].bclk < 0) return MCS_HAL_ENOTSUP;
+    if (bus < 0 || bus >= MCS_ESP_I2S_PORTS || bus > 1 || g_i2s_pins[bus].bclk < 0) return MCS_HAL_ENOTSUP;
     a_i2s_close(ctx, bus);
-    i2s_chan_config_t cc = I2S_CHANNEL_DEFAULT_CONFIG((i2s_port_t)bus, I2S_ROLE_MASTER);
+    i2s_chan_config_t cc = I2S_CHANNEL_DEFAULT_CONFIG(MCS_ESP_I2S_PORT(bus), I2S_ROLE_MASTER);
     uint8_t dir = c->direction ? c->direction : MCS_I2S_TX;
     esp_err_t e = i2s_new_channel(&cc, (dir & MCS_I2S_TX) ? &g_i2s_tx[bus] : NULL, (dir & MCS_I2S_RX) ? &g_i2s_rx[bus] : NULL);
     if (e != ESP_OK) return esp_rc(e);

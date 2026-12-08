@@ -4,10 +4,36 @@ import { createServer } from "node:http";
 import { readFile, mkdir } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
+import { mcubootImage } from "../../tests/flasher/mcuboot-fixture.mjs";
 const root = new URL("./", import.meta.url);
 const boards = JSON.parse(await readFile(new URL("boards.json", root)));
-const images = new Map();
+const images = new Map(),
+  variants = new Map();
+// an nRF54 image that starts at 0x0 (SWD): stack in RAM, reset handler inside
+const rawNrf = (n) => {
+  const b = new Uint8Array(n).fill(0x5a),
+    v = new DataView(b.buffer);
+  v.setUint32(0, 0x20040000, true);
+  v.setUint32(4, 0x00000101, true);
+  return b;
+};
 for (const board of boards) {
+  if (board.family === "NRF") {
+    const signed = mcubootImage(20000, { version: [1, 0, 0] });
+    if (board.methods.includes("mcuboot"))
+      images.set(`firmware/v1.0.0/microcs-1.0.0-${board.id}.${board.extension}`, signed);
+    else images.set(`firmware/v1.0.0/microcs-1.0.0-${board.id}.${board.extension}`, rawNrf(512));
+    if (board.swd?.variant) {
+      // MCUboot at 0x0, the signed MicroCS image in slot 0
+      const full = new Uint8Array(board.swd.mcubootAt + signed.length).fill(0xff);
+      full.set(rawNrf(512));
+      full.set(signed, board.swd.mcubootAt);
+      const path = `firmware/v1.0.0/microcs-1.0.0-${board.id}-${board.swd.variant}.${board.extension}`;
+      images.set(path, full);
+      variants.set(path, [board.id, board.swd.variant]);
+    }
+    continue;
+  }
   const bytes = new Uint8Array(
       board.family === "ESP32" ? board.bootOffset + 32 : 512,
     ),
@@ -37,7 +63,8 @@ for (const board of boards) {
   );
 }
 const assets = [...images].map(([path, bytes]) => ({
-  board: boards.find((b) => path.endsWith(`-${b.id}.${b.extension}`)).id,
+  board: variants.get(path)?.[0] ?? boards.find((b) => path.endsWith(`-${b.id}.${b.extension}`)).id,
+  ...(variants.has(path) ? { variant: variants.get(path)[1] } : {}),
   path,
   name: path.split("/").pop(),
   size: bytes.length,
@@ -116,6 +143,15 @@ try {
   };
   const ready = () =>
     page.getByText("Ready to install", { exact: true }).waitFor();
+  // headless browsers may lack WebUSB: the SWD method only needs the API to exist until a test
+  // replaces requestDevice
+  await page.addInitScript(() => {
+    if (!navigator.usb)
+      Object.defineProperty(navigator, "usb", {
+        value: { requestDevice: async () => Promise.reject(new DOMException("No device selected", "NotFoundError")) },
+        configurable: true,
+      });
+  });
   await page.goto(`http://127.0.0.1:${server.address().port}/`);
   await ready();
   const bodyBackground = () =>
@@ -305,7 +341,7 @@ try {
   await sibling.close();
 
   await capture("desktop");
-  for (const family of ["ESP32", "RP2", "STM32"]) {
+  for (const family of ["ESP32", "RP2", "STM32", "NRF"]) {
     await page.selectOption("#family", family);
     const ids = await page
       .locator("#board option")
@@ -326,6 +362,7 @@ try {
       );
     }
   }
+  await page.selectOption("#family", "STM32");
   await page.selectOption("#board", "blackpill_f411ce");
   await ready();
   await page.selectOption("#method", "dfu");
@@ -454,6 +491,114 @@ try {
   );
   await page.evaluate(() => (window.fixtureSmallFlash = false));
 
+  // nRF54LM20 DK: the whole MCUboot serial recovery flow against a fake MCUboot behind a
+  // Web Serial port (echo, slot info, upload, image list with the image hash, reset).
+  await page.selectOption("#family", "NRF");
+  await ready();
+  await capture("nrf54");
+  await page.locator("#consent").check();
+  await page.evaluate(async () => {
+    const { SmpReader, serialFrames, smpPacket } = await import("./nrf.js");
+    const { parseMcubootImage } = await import("./core.js");
+    let enqueue;
+    const readable = new ReadableStream({
+      start(c) {
+        enqueue = (bytes) => c.enqueue(bytes);
+      },
+    });
+    const rx = new SmpReader();
+    let slot = null,
+      size = 0,
+      curr = 0;
+    const writable = new WritableStream({
+      write(chunk) {
+        rx.push(chunk);
+        for (const r of rx.packets.splice(0)) {
+          let body;
+          if (r.group === 0 && r.id === 0) body = { r: r.body.d };
+          else if (r.group === 0 && r.id === 5) {
+            body = { rc: 0 };
+            window.fixtureNrfReset = true;
+          } else if (r.group === 1 && r.id === 6)
+            body = { images: [{ image: 0, slots: [{ slot: 0, size: 983040, upload_image_id: 1 }] }] };
+          else if (r.group === 1 && r.id === 0)
+            body = {
+              images:
+                slot && curr === size
+                  ? [{ slot: 0, version: "1.0.0", hash: parseMcubootImage(slot).hash }]
+                  : [],
+            };
+          else if (r.group === 1 && r.id === 1) {
+            if (r.body.off === 0) {
+              size = r.body.len;
+              slot = new Uint8Array(size);
+            }
+            slot.set(r.body.data, r.body.off);
+            curr = r.body.off + r.body.data.length;
+            body = { rc: 0, off: curr };
+          } else body = { rc: 8 };
+          enqueue(serialFrames(smpPacket(r.op + 1, r.group, r.id, r.seq, body)));
+        }
+      },
+    });
+    Object.defineProperty(navigator, "serial", {
+      value: {
+        requestPort: async () => ({
+          async open() {},
+          readable,
+          writable,
+          async close() {
+            window.fixtureNrfClosed = true;
+          },
+        }),
+      },
+      configurable: true,
+    });
+  });
+  await page.locator("#flash").click();
+  await page.getByText("MicroCS installed", { exact: true }).waitFor();
+  // the port is released in the install's finally block, after the status text
+  await page.waitForFunction(() => window.fixtureNrfClosed === true);
+  assert.equal(await page.evaluate(() => window.fixtureNrfReset), true);
+  assert.match(await page.locator("#log").textContent(), /Verified by MCUboot/);
+  await page.selectOption("#family", "ESP32");
+  await ready();
+
+  // XIAO nRF54LM20A V1: the SWD install through a fake CMSIS-DAP debugger on a simulated
+  // nRF54LM20A (tests/flasher/swd-fixture.mjs): identify, halt, RRAM write, readback, reset.
+  const probe = (await readFile(new URL("../../tests/flasher/swd-fixture.mjs", root), "utf8")).replace(/^export /gm, "");
+  await page.addScriptTag({ content: `${probe}\nwindow.FakeNrf54lProbe = FakeNrf54lProbe;` });
+  await page.selectOption("#family", "NRF");
+  await page.selectOption("#board", "xiao_nrf54lm20a");
+  await ready();
+  assert.equal(await page.locator("#method").inputValue(), "swd");
+  await capture("xiao-swd");
+  await page.locator("#consent").check();
+  await page.evaluate(() => {
+    window.fixtureProbe = new window.FakeNrf54lProbe();
+    window.fixtureProbe.rram.fill(0x5a, 0x100000, 0x100100);
+    Object.defineProperty(navigator, "usb", {
+      value: { requestDevice: async () => window.fixtureProbe },
+      configurable: true,
+    });
+  });
+  await page.locator("#flash").click();
+  await page.getByText("MicroCS installed", { exact: true }).waitFor();
+  assert.match(await page.locator("#log").textContent(), /Verified: all 512 bytes/);
+  assert.deepEqual(
+    await page.evaluate(() => [window.fixtureProbe.resets, window.fixtureProbe.rram[0x100000], window.fixtureProbe.rram[8], window.fixtureProbe.claimed]),
+    [1, 0x5a, 0x5a, false],
+  );
+  // V2: the SWD method takes the -full image (MCUboot + MicroCS), the USB update the signed one
+  await page.selectOption("#board", "xiao_nrf54lm20a_v2");
+  await ready();
+  assert.match(await page.locator("#filename").textContent(), /xiao_nrf54lm20a_v2-full\.bin$/);
+  await page.selectOption("#method", "mcuboot");
+  await ready();
+  assert.match(await page.locator("#filename").textContent(), /xiao_nrf54lm20a_v2\.bin$/);
+  await page.selectOption("#family", "ESP32");
+  await ready();
+
   await page.unroute("**/vendor.js");
   await page.setViewportSize({ width: 390, height: 844 });
   await capture("mobile");
@@ -539,7 +684,7 @@ try {
   await capture("unsupported");
   assert.deepEqual(errors, []);
   console.log(
-    "Browser UI passed: 22 targets, consent, UF2 copy, cancel/unlock, mobile, dark, missing target, catalog refresh races, catalog recovery, checksum mismatch, reset fallback, unsupported browser, persisted/cross-tab theme overrides, blocked storage, board-catalog startup recovery, and AA palette contrast.",
+    "Browser UI passed: 23 targets, consent, UF2 copy, MCUboot serial recovery, cancel/unlock, mobile, dark, missing target, catalog refresh races, catalog recovery, checksum mismatch, reset fallback, unsupported browser, persisted/cross-tab theme overrides, blocked storage, board-catalog startup recovery, and AA palette contrast.",
   );
 } finally {
   await browser.close();

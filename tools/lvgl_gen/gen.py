@@ -7,7 +7,7 @@ MicroCS binding: modules/lvgl/mcs_lvgl_api.inc (+ Studio / docs data).
 Every API entry is guarded by the range of LVGL versions it exists in (MCS_LV_VER)
 and by the header's own #if feature conditions, so one generated file compiles
 against any LVGL 8.x / 9.x with any lv_conf.h."""
-import json, os, re, sys, glob, argparse
+import json, os, re, sys, glob, argparse, zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
@@ -88,8 +88,13 @@ VOIDP_RET_OBJ = {'lv_event_get_target', 'lv_event_get_current_target', 'lv_event
 PATH_PARAMS = {'path', 'src', 'fn', 'fontName', 'font_name', 'file_name', 'filename', 'path_p', 'src_path'}
 KEEP_STR = {'lv_label_set_text_static', 'lv_dropdown_set_text', 'lv_dropdown_set_options_static',
             'lv_checkbox_set_text_static', 'lv_spangroup_set_text_static', 'lv_span_set_text_static',
-            'lv_imagebutton_set_src', 'lv_imgbtn_set_src', 'lv_image_set_src', 'lv_img_set_src',
-            'lv_win_add_title', 'lv_list_add_text'}
+            'lv_image_set_src', 'lv_img_set_src', 'lv_win_add_title', 'lv_list_add_text'}
+# Image sources LVGL stores as a pointer without copying the text: style image sources
+# (bg / arc / bitmap mask) and the parts of an image button. A string there is a path:
+# it gets the VFS drive letter and is copied into a slot of the object / style
+# (lvb_arg_src_kept), keyed by function, parameter and selector / state.
+SRC_KEEP = {'lv_imagebutton_set_src', 'lv_imgbtn_set_src'}
+SRC_KEEP_RE = re.compile(r'^lv_(obj_set_style|style_set)_\w*(img|image|mask)_src$')
 
 
 def ver_num(tag):
@@ -269,51 +274,70 @@ class Gen:
         params = [p for p in ft['params'] if not (p['type']['k'] == 'name' and p['type']['name'] == 'void')]
         lines, sig = [], []
         ctypes = fn['params_c'] if fn['params_c'] != ['void'] else []
+        keep_src = name in SRC_KEEP or bool(SRC_KEEP_RE.match(name))
+        kept_src = []   # parameters converted after the others (their key needs the selector)
         for i, p in enumerate(params):
             kind = self.param_code(tag, name, i, p, lines)
             if kind is None:
                 return None, 'param %d (%s): %s' % (i, p.get('name'), tag.resolve(p['type'])[1])
             ct = ctypes[i]
+            if keep_src and i > 0 and kind in ('voidp', 'str') and sig and sig[0][0].startswith('ptr:'):
+                lines[-1] = '    %s a%d = NULL;' % (ct, i)
+                kept_src.append((i, ct))
             if '%s' in lines[-1]:
                 lines[-1] = lines[-1].replace('%s', re.sub(r'^const\s+', '', ct) if kind.startswith('struct:') else ct)
             sig.append((kind, ct))
+        if kept_src:
+            names = [p.get('name') or '' for p in params]
+            sel = next((k for k, n in enumerate(names) if n in ('selector', 'state') and sig[k][0] == 'int'), None)
+            slot = 'SL_SRC_OBJ' if sig[0][0] in ('ptr:lv_obj_t', 'ptr:_lv_obj_t') else 'SL_SRC_STYLE'
+            fid = zlib.crc32(name.encode()) & 0xFFFF
+            for i, ct in kept_src:
+                lines.append('    if (!mcs_has_exception(vm)) a%d = (%s)lvb_arg_src_kept(vm, argv[%d], (const void*)a0, %s, LVB_SRC_KEY(%du, %d, %s));'
+                             % (i, ct, i, slot, fid, i, '(uintptr_t)a%d' % sel if sel is not None else '0'))
         rcat, rextra = tag.resolve(ft['ret'])
         rc = fn['ret_c']
         call = '%s(%s)' % (name, ', '.join('a%d' % i for i in range(len(params))))
         keep = ''
         if name in KEEP_STR and len(params) >= 2 and sig[0][0].startswith('ptr:'):
             keep = '    lvb_keep_for(vm, a0, "%s", argv[1]);\n' % name
+        # Every LVGL call runs under MCS_LVGL_LOCK (an RTOS GUI mutex; empty by default).
+        # The result is captured while locked; wrapping it for C# (which allocates and may
+        # register LVGL callbacks itself) happens after the unlock, except strings: LVGL
+        # may reuse their buffer as soon as another task gets the lock, so they are copied
+        # inside it.
+        lk, ul = '    MCS_LVGL_LOCK();\n', '    MCS_LVGL_UNLOCK();\n'
         if name in FONT_FREE and rcat == 'void' and len(params) == 1:
-            body = '    %s;\n    lvb_ud_t* u = ud_of(argv[0]); if (u) u->p = NULL;\n    return mcs_null();' % call
+            body = '%s    %s;\n%s    lvb_ud_t* u = ud_of(argv[0]); if (u) u->p = NULL;\n    return mcs_null();' % (lk, call, ul)
             rk = 'void'
         elif rcat == 'void':
-            body = '    %s;\n%s    return mcs_null();' % (call, keep)
+            body = '%s    %s;\n%s%s    return mcs_null();' % (lk, call, ul, keep)
             rk = 'void'
         elif rcat == 'int':
-            body = '    mcs_value_t r_ = mcs_int((mcs_int_t)%s);\n%s    return r_;' % (call, keep); rk = 'int'
+            body = '%s    mcs_int_t r_ = (mcs_int_t)%s;\n%s%s    return mcs_int(r_);' % (lk, call, ul, keep); rk = 'int'
         elif rcat == 'bool':
-            body = '    mcs_value_t r_ = mcs_bool(%s);\n%s    return r_;' % (call, keep); rk = 'bool'
+            body = '%s    bool r_ = %s;\n%s%s    return mcs_bool(r_);' % (lk, call, ul, keep); rk = 'bool'
         elif rcat == 'float':
-            body = '    return lvb_ret_float((double)%s);' % call; rk = 'float'
+            body = '%s    double r_ = (double)%s;\n%s    return lvb_ret_float(r_);' % (lk, call, ul); rk = 'float'
         elif rcat == 'color':
-            body = '    return lvb_ret_color(%s);' % call; rk = 'color'
+            body = '%s    lv_color_t r_ = %s;\n%s    return lvb_ret_color(r_);' % (lk, call, ul); rk = 'color'
         elif rcat == 'charbuf':
-            body = '    return lvb_ret_str(vm, (const char*)%s);' % call; rk = 'str'
+            body = '%s    mcs_value_t r_ = lvb_ret_str(vm, (const char*)%s);\n%s    return r_;' % (lk, call, ul); rk = 'str'
         elif rcat == 'str':
-            body = '    return lvb_ret_str(vm, %s);' % call; rk = 'str'
+            body = '%s    mcs_value_t r_ = lvb_ret_str(vm, %s);\n%s    return r_;' % (lk, call, ul); rk = 'str'
         elif rcat == 'ptr':
             cls = self.note_class(rextra, tag)
             if cls in OBJ_TYPES and name.endswith('_create'):
-                body = '    return lvb_ret_created(vm, (void*)%s);' % call
+                body = '%s    void* p_ = (void*)%s;\n%s    return lvb_ret_created(vm, p_);' % (lk, call, ul)
             else:
-                body = '    return lvb_ret_ptr(vm, (void*)%s, %s);' % (call, cid(cls))
+                body = '%s    void* p_ = (void*)%s;\n%s    return lvb_ret_ptr(vm, p_, %s);' % (lk, call, ul, cid(cls))
             rk = 'ptr:' + cls
         elif rcat == 'voidp' and name in VOIDP_RET_OBJ:
-            body = '    return lvb_ret_ptr(vm, (void*)%s, LVB_C_lv_obj_t);' % call; rk = 'ptr:lv_obj_t'
+            body = '%s    void* p_ = (void*)%s;\n%s    return lvb_ret_ptr(vm, p_, LVB_C_lv_obj_t);' % (lk, call, ul); rk = 'ptr:lv_obj_t'
             self.note_class('lv_obj_t', tag)
         elif rcat == 'struct':
             cls = self.note_class(rextra, tag)
-            body = '    %s r_ = %s;\n    return lvb_ret_struct(vm, &r_, sizeof r_, %s);' % (rc, call, cid(cls))
+            body = '%s    %s r_ = %s;\n%s    return lvb_ret_struct(vm, &r_, sizeof r_, %s);' % (lk, rc, call, ul, cid(cls))
             rk = 'struct:' + cls
         else:
             return None, 'returns %s' % rextra

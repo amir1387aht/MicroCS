@@ -111,6 +111,11 @@ int main(int argc, char** argv) {
     fail_setup = 1;
     CHECK(!command("newapp\n")); CHECK(rt.vm == NULL);
     CHECK(!command("run /app.cs\n"));
+    /* without a VM the files can still be managed (that is how a user frees the device) */
+    CHECK(!mcs_vfs_write_file(&rt.vfs,"/novm.txt","x",1,false));
+    CHECK(command("ls /\n")); CHECK(strstr(output,"novm.txt") != NULL);
+    CHECK(command("rm /novm.txt\n"));
+    { mcs_vfs_stat_t st; CHECK(mcs_vfs_stat(&rt.vfs,"/novm.txt",&st) != 0); }
     fail_setup = 0;
     CHECK(command("newapp\ninfo\n")); CHECK(rt.vm != NULL);
     CHECK(rt.pool.used == baseline);

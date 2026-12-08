@@ -1,7 +1,7 @@
 /* MicroCS on any Zephyr board: a C# REPL on the console (UART or USB), files
  * on LittleFS (boot.cs / jobs.cfg / main.cs run at start-up), every peripheral
  * from the devicetree, and the machine protocol MicroCS Studio and
- * tools/mcs_remote.py use (Ctrl-A on the console). */
+ * tools/mcs_remote.py use (Ctrl-A on the console). Board files: boards/. */
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/uart.h>
 #include <string.h>
@@ -48,8 +48,8 @@ int main(void) {
 #else
 #define MCS_EXAMPLE_FS MCS_FLASHFS_TINYFS
 #endif
-#if FIXED_PARTITION_EXISTS(storage_partition)
-    if (mcs_zephyr_flash_area_init(&flash, FIXED_PARTITION_ID(storage_partition)) == 0 &&
+#if MCS_Z_PARTITION_EXISTS(storage_partition)
+    if (mcs_zephyr_flash_area_init(&flash, MCS_Z_PARTITION_ID(storage_partition)) == 0 &&
         mcs_flashfs_mount(&flashfs, &flash.flash, 0, 0, MCS_EXAMPLE_FS, MCS_FLASHFS_FORMAT_IF_NEEDED) == 0) {
         cfg.fs_ops = flashfs.ops;
         cfg.fs_ctx = flashfs.ctx;

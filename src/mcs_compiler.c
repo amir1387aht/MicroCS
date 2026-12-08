@@ -63,6 +63,7 @@ typedef struct {
     mcs_function_t* last_store_fn;
     struct kt_ent* kt;    /* known_type_name memo, allocated on first use */
     struct tn_ent* tn;    /* type_name memo, allocated on first use */
+    int depth;            /* code generation nesting (MCS_COMPILE_MAX_DEPTH) */
 } comp_t;
 
 static uint8_t compile_expr(comp_t* c, node_t* n);
@@ -366,7 +367,7 @@ static member_t* find_member(classdecl_t* cls, const char* name, uint32_t len, c
     return NULL;
 }
 static bool expression_name(node_t* n, char* buf, uint32_t* len) {
-    if (!n || (n->kind != N_NAME && n->kind != N_MEMBER)) return false;
+    if (!n || (n->kind != N_NAME && n->kind != N_MEMBER) || mcs_native_stack_low()) return false;
     if (n->kind == N_MEMBER) {
         if (!expression_name(n->a, buf, len) || *len >= 255) return false;
         buf[(*len)++] = '.';
@@ -519,6 +520,8 @@ static bool name_is_variable(comp_t* c, const char* name, uint32_t len) {
 }
 
 static bool fold(comp_t* c, node_t* n, mcs_value_t* out) {
+    /* recursive on (constant) operator chains: the stack guard must hold here too */
+    if (mcs_native_stack_low()) cerr(c, n->line, "code is nested too deeply (split long expressions or deep blocks)");
     switch (n->kind) {
     case N_INT: *out = mcs_int(n->ival); return true;
 #if MCS_ENABLE_FLOAT
@@ -1120,7 +1123,20 @@ static uint8_t compile_interp(comp_t* c, node_t* n) {
     return PT_STRING;
 }
 
+/* The parser bounds what it nests, but `a + b + ... + z` is one loop there and a left-deep
+ * tree here: the code generator recursing on it needs its own bound. */
+static void cnest_enter(comp_t* c, node_t* n) {
+    if (++c->depth > MCS_COMPILE_MAX_DEPTH || mcs_native_stack_low())
+        cerr(c, n ? n->line : 0, "code is nested too deeply (split long expressions or deep blocks)");
+}
+static uint8_t compile_expr_inner(comp_t* c, node_t* n);
 static uint8_t compile_expr(comp_t* c, node_t* n) {
+    cnest_enter(c, n);
+    uint8_t pt = compile_expr_inner(c, n);
+    c->depth--;
+    return pt;
+}
+static uint8_t compile_expr_inner(comp_t* c, node_t* n) {
     uint32_t saved_line = c->line;
     c->line = n->line;
     uint8_t pt = PT_ANY;
@@ -1284,6 +1300,7 @@ static uint8_t compile_expr(comp_t* c, node_t* n) {
 
 /* ------------------------------------------------------------ statements */
 static void predeclare(comp_t* c, node_t* n, bool follow) {
+    if (n && mcs_native_stack_low()) cerr(c, n->line, "code is nested too deeply (split long expressions or deep blocks)");
     for (; n; n = follow ? n->next : NULL) {
         if (n->kind == N_LAMBDA || mcs_node_leaf(n->kind)) continue;
         if (n->kind == N_IS && n->name) {
@@ -1320,6 +1337,9 @@ static void predeclare(comp_t* c, node_t* n, bool follow) {
     }
 }
 static bool has_pattern(node_t* n, bool follow) {
+    /* native stack nearly gone (NuttX): say "maybe" - predeclare() then walks the same
+     * tree with its own check and reports the nesting error */
+    if (mcs_native_stack_low()) return n != NULL;
     for (; n; n = follow ? n->next : NULL) {
         if (n->kind == N_LAMBDA || mcs_node_leaf(n->kind)) continue;
         if ((n->kind == N_IS && n->name) || n->kind == N_ARG_OUT) return true;
@@ -1629,7 +1649,13 @@ static void compile_embedded(comp_t* c, node_t* n) {
     begin_scope(c); compile_stmt(c, n); end_scope(c);
 }
 
+static void compile_stmt_inner(comp_t* c, node_t* n);
 static void compile_stmt(comp_t* c, node_t* n) {
+    cnest_enter(c, n);
+    compile_stmt_inner(c, n);
+    c->depth--;
+}
+static void compile_stmt_inner(comp_t* c, node_t* n) {
     c->line = n->line;
     fcomp_t* f = c->fc;
     switch (n->kind) {
@@ -2126,7 +2152,7 @@ static mcs_function_t* compile_source(mcs_vm_t* vm, const char* name, const char
     if (!mcs_parse(&w->ctx, src, &w->prog)) goto done;
     {
         comp_t* c = (comp_t*)arena_alloc(&w->arena, sizeof(comp_t));
-        c->ctx = &w->ctx; c->vm = vm; c->prog = &w->prog; c->arr_conv = 0xff; c->gvars = NULL; c->kt = NULL; c->tn = NULL;
+        c->ctx = &w->ctx; c->vm = vm; c->prog = &w->prog; c->arr_conv = 0xff; c->gvars = NULL; c->kt = NULL; c->tn = NULL; c->depth = 0;
         c->src_name = mcs_intern_c(vm, name);
         if (setjmp(c->jb)) goto done;
         fcomp_t* mainfc = (fcomp_t*)arena_alloc(&w->arena, sizeof(fcomp_t));

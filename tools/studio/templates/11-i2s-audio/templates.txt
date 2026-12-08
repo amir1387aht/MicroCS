@@ -12,3 +12,12 @@ Generate a sine tone and send it to an I2S DAC / amplifier.
 [i2s_mic.cs] I2S microphone level
 requires: I2S, Math, Float, Format
 Read samples from an I2S microphone and print the level.
+
+[pdm_mic_level.cs] PDM microphone level meter
+requires: Microphone, Format
+Sound level bars from a PDM microphone (XIAO nRF54LM20A on-board mic, or any board with a
+Microphone backend).
+
+[pdm_mic_record.cs] Record a WAV from the PDM microphone
+requires: Microphone, Filesystem.Streams, Format
+Record one second of 16 kHz audio from the microphone into /rec.wav.

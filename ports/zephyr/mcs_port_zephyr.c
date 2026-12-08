@@ -1,8 +1,15 @@
 /* MicroCS port for Zephyr RTOS - portable driver APIs only. See mcs_port_zephyr.h. */
 #include "mcs_port_zephyr.h"
 #include "mcs_driver.h"
+#ifdef MCS_Z_NPM1300_CHARGER
+#include "mcs_port_zephyr_npm1300.h"
+#endif
+#ifdef MCS_Z_IMU
+#include "mcs_port_zephyr_imu.h"
+#endif
 #include <string.h>
 #include <zephyr/kernel.h>
+#include <zephyr/version.h>
 #if defined(CONFIG_POWEROFF)
 #include <zephyr/sys/poweroff.h>
 #endif
@@ -60,6 +67,8 @@
 #define DEV_OR_NULL(node) COND_CODE_1(DT_NODE_HAS_STATUS(node, okay), (DEVICE_DT_GET(node)), (NULL))
 #define LBL(l) DEV_OR_NULL(DT_NODELABEL(l))
 #define ALIAS_OR(a, fallback) COND_CODE_1(DT_NODE_EXISTS(DT_ALIAS(a)), (DEV_OR_NULL(DT_ALIAS(a))), (fallback))
+/* node label l when it is enabled, else `next` (chains pick the first enabled instance) */
+#define OK_OR(l, next) COND_CODE_1(DT_NODE_HAS_STATUS(DT_NODELABEL(l), okay), (DEVICE_DT_GET(DT_NODELABEL(l))), (next))
 
 static mcs_zephyr_cfg_t g_cfg;
 
@@ -86,12 +95,52 @@ static const struct device* const g_ports[] = { LBL(gpio0), LBL(gpio1), LBL(gpio
                                                 LBL(gpio6), LBL(gpio7) };
 #endif
 #define NPORTS ARRAY_SIZE(g_ports)
+/* pins per port from `ngpios` (nRF54L: P0 10, P1 32, P2 11, P3 13; STM32 16) - a pin past
+ * the end would reach another port's registers or trip a driver assertion */
+#define NPINS(l) DT_PROP_OR(DT_NODELABEL(l), ngpios, 32)
+#if LETTER_PORTS
+static const uint8_t g_npins[] = { NPINS(gpioa), NPINS(gpiob), NPINS(gpioc), NPINS(gpiod), NPINS(gpioe), NPINS(gpiof),
+                                   NPINS(gpiog), NPINS(gpioh), NPINS(gpioi), NPINS(gpioj), NPINS(gpiok) };
+#else
+static const uint8_t g_npins[] = { NPINS(gpio0), NPINS(gpio1), NPINS(gpio2), NPINS(gpio3), NPINS(gpio4), NPINS(gpio5),
+                                   NPINS(gpio6), NPINS(gpio7) };
+#endif
 static const struct device* port_of(int pin) {
-    if (pin < 0 || (unsigned)(pin >> 5) >= NPORTS) return NULL;
+    if (pin < 0 || (unsigned)(pin >> 5) >= NPORTS || (pin & 31) >= g_npins[pin >> 5]) return NULL;
     return g_ports[pin >> 5];
+}
+/* Board names from the standard devicetree aliases: "LED0".."LED3" (led0..led3, "LED" =
+ * "LED_BUILTIN" = LED0) and "SW0".."SW3" / "BUTTON0".."BUTTON3" (sw0..sw3, "BUTTON" = SW0).
+ * They name the pin only: levels stay raw (DK buttons and some LEDs are active low). */
+typedef struct { const char* name; const struct device* port; uint8_t pin; } zname_t;
+#define ZNAME(nm, a) COND_CODE_1(DT_NODE_HAS_PROP(DT_ALIAS(a), gpios), \
+    ({ nm, DEV_OR_NULL(DT_GPIO_CTLR(DT_ALIAS(a), gpios)), DT_GPIO_PIN(DT_ALIAS(a), gpios) },), ())
+static const zname_t g_names[] = {
+    ZNAME("LED0", led0) ZNAME("LED1", led1) ZNAME("LED2", led2) ZNAME("LED3", led3)
+    ZNAME("SW0", sw0) ZNAME("SW1", sw1) ZNAME("SW2", sw2) ZNAME("SW3", sw3)
+    { NULL, NULL, 0 }
+};
+static int up(int c) { return c >= 'a' && c <= 'z' ? c - 32 : c; }
+static bool name_eq(const char* a, const char* b) {      /* b is upper case */
+    for (; *a && *b; a++, b++) if (up(*a) != *b) return false;
+    return !*a && !*b;
+}
+static int board_name_pin(const char* s) {
+    char want[4] = "SW0";
+    if (name_eq(s, "LED") || name_eq(s, "LED_BUILTIN")) s = "LED0";
+    else if (name_eq(s, "BUTTON") || name_eq(s, "SW")) s = "SW0";
+    else if (strlen(s) == 7 && up(s[0]) == 'B' && up(s[1]) == 'U' && up(s[2]) == 'T' && up(s[3]) == 'T' &&
+             up(s[4]) == 'O' && up(s[5]) == 'N') { want[2] = s[6]; s = want; }      /* BUTTONn = SWn */
+    for (const zname_t* n = g_names; n->name; n++) {
+        if (!name_eq(s, n->name) || !n->port) continue;
+        for (unsigned p = 0; p < NPORTS; p++) if (g_ports[p] == n->port) return (int)(p * 32 + n->pin);
+    }
+    return -1;
 }
 static int z_pin_lookup(void* ctx, const char* s) {
     (void)ctx;
+    int named = board_name_pin(s);
+    if (named >= 0) return named;
     /* "PA5" -> port A, "P0.13" -> port 0 (32 pins per port); else generic numbers */
     if ((s[0] == 'P' || s[0] == 'p') && ((s[1] >= 'A' && s[1] <= 'K') || (s[1] >= 'a' && s[1] <= 'k')) && s[2]) {
         int port = (s[1] | 0x20) - 'a', n = 0;
@@ -186,7 +235,11 @@ static void uart_isr(const struct device* dev, void* ud) {
     rxring_t* r = (rxring_t*)ud;
     uint8_t c;
     bool was_empty = r->head == r->tail, got = false;
-    while (uart_irq_update(dev) && uart_irq_rx_ready(dev)) {
+    /* uart_irq_update() returns int up to Zephyr 4.4 and void from 4.5: call it as a statement
+     * (its result was always 1 in practice) so the same code builds on every release */
+    for (;;) {
+        uart_irq_update(dev);
+        if (!uart_irq_rx_ready(dev)) break;
         while (uart_fifo_read(dev, &c, 1) == 1) {
             uint16_t next = (uint16_t)((r->head + 1) % MCS_ZEPHYR_UART_RXBUF);
             if (next != r->tail) { r->buf[r->head] = c; r->head = next; got = true; }
@@ -285,7 +338,10 @@ static int z_uart_available(void* ctx, int port) {
 
 /* ------------------------------------------------------------------ I2C */
 #if defined(CONFIG_I2C)
-static const struct device* const g_i2c[] = { ALIAS_OR(mcs_i2c0, LBL(i2c0)), ALIAS_OR(mcs_i2c1, LBL(i2c1)) };
+/* bus 0 falls back to the first enabled of i2c0 and the nRF54L instances (i2c20..i2c24, i2c30) */
+static const struct device* const g_i2c[] = {
+    ALIAS_OR(mcs_i2c0, OK_OR(i2c0, OK_OR(i2c20, OK_OR(i2c21, OK_OR(i2c22, OK_OR(i2c23, OK_OR(i2c24, OK_OR(i2c30, NULL)))))))),
+    ALIAS_OR(mcs_i2c1, LBL(i2c1)) };
 static const struct device* i2c_of(int bus) {
     const struct device* d = bus >= 0 && bus < (int)ARRAY_SIZE(g_i2c) ? g_i2c[bus] : NULL;
     return d && device_is_ready(d) ? d : NULL;
@@ -303,6 +359,11 @@ static int z_i2c_open(void* ctx, int bus, uint32_t freq) {
     if (!freq) return 0;
     uint32_t sp = freq >= 1000000 ? I2C_SPEED_FAST_PLUS : freq >= 400000 ? I2C_SPEED_FAST : I2C_SPEED_STANDARD;
     int r = i2c_configure(d, MCS_I2C_MODE | I2C_SPEED_SET(sp));
+    /* controllers without Fast-mode Plus (or a slower bus clock) take the next speed down */
+    while ((r == -EINVAL || r == -ENOTSUP) && sp > I2C_SPEED_STANDARD) {
+        sp--;
+        r = i2c_configure(d, MCS_I2C_MODE | I2C_SPEED_SET(sp));
+    }
     return r == -ENOSYS ? 0 : z_rc(r);
 }
 static int z_i2c_write(void* ctx, int bus, int addr, const uint8_t* s, size_t n) {
@@ -325,7 +386,10 @@ static int z_i2c_probe(void* ctx, int bus, int addr) {
 
 /* ------------------------------------------------------------------ SPI */
 #if defined(CONFIG_SPI)
-static const struct device* const g_spi[] = { ALIAS_OR(mcs_spi0, LBL(spi1)), ALIAS_OR(mcs_spi1, LBL(spi2)) };
+/* bus 0 falls back to the first enabled of spi1 and the nRF54L instances (spi00, spi20..spi24, spi30) */
+static const struct device* const g_spi[] = {
+    ALIAS_OR(mcs_spi0, OK_OR(spi1, OK_OR(spi00, OK_OR(spi20, OK_OR(spi21, OK_OR(spi22, OK_OR(spi23, OK_OR(spi24, OK_OR(spi30, NULL))))))))),
+    ALIAS_OR(mcs_spi1, LBL(spi2)) };
 static struct spi_config g_spicfg[ARRAY_SIZE(g_spi)];
 static const struct device* spi_of(int bus) {
     const struct device* d = bus >= 0 && bus < (int)ARRAY_SIZE(g_spi) ? g_spi[bus] : NULL;
@@ -564,10 +628,12 @@ static int z_can_recv(void* ctx, int bus, mcs_can_frame_t* fr, uint32_t timeout_
 #endif
 
 /* ------------------------------------------------------------------ I2S */
-/* I2S.Open(0) = alias mcs-i2s0 (fallback: node label i2s0), I2S.Open(1) = alias mcs-i2s1.
+/* I2S.Open(0) = alias mcs-i2s0 (fallback: node label i2s0, or the nRF54L TDM block `tdm`, which
+ * implements the Zephyr I2S API), I2S.Open(1) = alias mcs-i2s1.
  * Audio moves through a memory slab of MCS_ZEPHYR_I2S_BLOCKS blocks; the stream
  * starts once the first TX block is queued (or on the first read) and drains on Close. */
-#if defined(CONFIG_I2S) && (DT_NODE_EXISTS(DT_ALIAS(mcs_i2s0)) || DT_NODE_EXISTS(DT_NODELABEL(i2s0)) || DT_NODE_EXISTS(DT_ALIAS(mcs_i2s1)))
+#if defined(CONFIG_I2S) && (DT_NODE_EXISTS(DT_ALIAS(mcs_i2s0)) || DT_NODE_EXISTS(DT_NODELABEL(i2s0)) || \
+                            DT_NODE_EXISTS(DT_NODELABEL(tdm)) || DT_NODE_EXISTS(DT_ALIAS(mcs_i2s1)))
 #define MCS_Z_I2S 1
 #ifndef MCS_ZEPHYR_I2S_BLOCK
 #define MCS_ZEPHYR_I2S_BLOCK 1024      /* bytes per DMA block (a multiple of the frame size) */
@@ -575,7 +641,7 @@ static int z_can_recv(void* ctx, int bus, mcs_can_frame_t* fr, uint32_t timeout_
 #ifndef MCS_ZEPHYR_I2S_BLOCKS
 #define MCS_ZEPHYR_I2S_BLOCKS 4
 #endif
-static const struct device* const g_i2s[] = { ALIAS_OR(mcs_i2s0, LBL(i2s0)), ALIAS_OR(mcs_i2s1, NULL) };
+static const struct device* const g_i2s[] = { ALIAS_OR(mcs_i2s0, OK_OR(i2s0, OK_OR(tdm, NULL))), ALIAS_OR(mcs_i2s1, NULL) };
 K_MEM_SLAB_DEFINE_STATIC(g_i2s_slab0, MCS_ZEPHYR_I2S_BLOCK, MCS_ZEPHYR_I2S_BLOCKS, 4);
 K_MEM_SLAB_DEFINE_STATIC(g_i2s_slab1, MCS_ZEPHYR_I2S_BLOCK, MCS_ZEPHYR_I2S_BLOCKS, 4);
 static struct k_mem_slab* const g_i2s_slab[] = { &g_i2s_slab0, &g_i2s_slab1 };
@@ -686,6 +752,131 @@ static int z_i2s_read(void* ctx, int bus, uint8_t* buf, size_t n, uint32_t timeo
 }
 #endif
 
+/* ------------------------------------------------------------------ microphone (PDM / DMIC) */
+/* Microphone 0 = alias mcs-mic0, then dmic0 / dmic20 (XIAO nRF54LM20A: the on-board MSM261 on
+ * PDM20, P1.13 CLK / P1.14 DIN, powered from the nPM1300 LDO1), then node labels pdm20 / pdm0;
+ * microphone 1 = alias mcs-mic1. Zephyr's DMIC API (CONFIG_AUDIO=y, CONFIG_AUDIO_DMIC=y):
+ * 16-bit PCM in blocks of MCS_ZEPHYR_MIC_BLOCK_MS from a memory slab. The PDM clock range
+ * MCS_ZEPHYR_MIC_CLK_MIN / _MAX suits common PDM microphones (1.0 .. 3.2 MHz). */
+#if defined(CONFIG_AUDIO_DMIC)
+#include <zephyr/audio/dmic.h>
+#define MIC0_NODE COND_CODE_1(DT_NODE_EXISTS(DT_ALIAS(mcs_mic0)), (DT_ALIAS(mcs_mic0)), \
+    (COND_CODE_1(DT_NODE_EXISTS(DT_ALIAS(dmic0)), (DT_ALIAS(dmic0)), \
+    (COND_CODE_1(DT_NODE_EXISTS(DT_ALIAS(dmic20)), (DT_ALIAS(dmic20)), \
+    (COND_CODE_1(DT_NODE_EXISTS(DT_NODELABEL(pdm20)), (DT_NODELABEL(pdm20)), (DT_NODELABEL(pdm0)))))))))
+#if DT_NODE_HAS_STATUS(MIC0_NODE, okay) || \
+    (DT_NODE_EXISTS(DT_ALIAS(mcs_mic1)) && DT_NODE_HAS_STATUS(DT_ALIAS(mcs_mic1), okay))
+#define MCS_Z_MIC 1
+#ifndef MCS_ZEPHYR_MIC_BLOCK_MS
+#define MCS_ZEPHYR_MIC_BLOCK_MS 20            /* ms of audio per DMA block */
+#endif
+#ifndef MCS_ZEPHYR_MIC_BLOCKS
+#define MCS_ZEPHYR_MIC_BLOCKS 4
+#endif
+#ifndef MCS_ZEPHYR_MIC_MAX_RATE
+#define MCS_ZEPHYR_MIC_MAX_RATE 48000
+#endif
+#ifndef MCS_ZEPHYR_MIC_CLK_MIN
+#define MCS_ZEPHYR_MIC_CLK_MIN 1000000
+#endif
+#ifndef MCS_ZEPHYR_MIC_CLK_MAX
+#define MCS_ZEPHYR_MIC_CLK_MAX 3200000
+#endif
+/* largest block: stereo at the highest rate, 16-bit */
+#define MIC_BLOCK_MAX (2 * 2 * MCS_ZEPHYR_MIC_MAX_RATE * MCS_ZEPHYR_MIC_BLOCK_MS / 1000)
+#ifdef CONFIG_DCACHE_LINE_SIZE
+#define MIC_ALIGN MAX(4, CONFIG_DCACHE_LINE_SIZE)
+#else
+#define MIC_ALIGN 4
+#endif
+#define MIC_DEV(n) COND_CODE_1(DT_NODE_HAS_STATUS(n, okay), (DEVICE_DT_GET(n)), (NULL))
+static const struct device* const g_mic[] = {
+    MIC_DEV(MIC0_NODE),
+    COND_CODE_1(DT_NODE_EXISTS(DT_ALIAS(mcs_mic1)), (MIC_DEV(DT_ALIAS(mcs_mic1))), (NULL)),
+};
+K_MEM_SLAB_DEFINE_STATIC(g_mic_slab, MIC_BLOCK_MAX, MCS_ZEPHYR_MIC_BLOCKS, MIC_ALIGN);
+static struct {
+    bool on;
+    uint8_t* blk; size_t len, pos;           /* the block being handed out */
+} g_mics[ARRAY_SIZE(g_mic)];
+static const struct device* mic_of(int m) {
+    return m >= 0 && m < (int)ARRAY_SIZE(g_mic) && g_mic[m] && device_is_ready(g_mic[m]) ? g_mic[m] : NULL;
+}
+/* microphones that exist in the devicetree (Microphone.Count) */
+static uint8_t mic_count(void) {          /* a driver that failed to start counts as absent */
+    uint8_t n = 0;
+    while (n < ARRAY_SIZE(g_mic) && mic_of(n)) n++;
+    return n;
+}
+static void mic_release(int m) {
+    if (g_mics[m].blk) { k_mem_slab_free(&g_mic_slab, g_mics[m].blk); g_mics[m].blk = NULL; }
+    g_mics[m].len = g_mics[m].pos = 0;
+}
+static int z_mic_close(void* ctx, int m) {
+    (void)ctx;
+    const struct device* d = mic_of(m);
+    if (!d) return MCS_HAL_ENOTSUP;
+    if (g_mics[m].on) (void)dmic_trigger(d, DMIC_TRIGGER_STOP);
+    mic_release(m);
+    /* hand back blocks still queued in the driver */
+    void* b; size_t n;
+    while (g_mics[m].on && dmic_read(d, 0, &b, &n, 0) == 0) k_mem_slab_free(&g_mic_slab, b);
+    g_mics[m].on = false;
+    return 0;
+}
+static int z_mic_open(void* ctx, int m, const mcs_mic_cfg_t* c) {
+    const struct device* d = mic_of(m);
+    if (!d) return MCS_HAL_ENOTSUP;
+    for (int i = 0; i < (int)ARRAY_SIZE(g_mic); i++)      /* one slab: one microphone at a time */
+        if (g_mics[i].on && i != m) return MCS_HAL_EBUSY;
+    if (g_mics[m].on) z_mic_close(ctx, m);
+    if (c->sample_rate > MCS_ZEPHYR_MIC_MAX_RATE) return MCS_HAL_EINVAL;
+    struct pcm_stream_cfg stream = {
+        .pcm_rate = c->sample_rate, .pcm_width = 16,
+        .block_size = (uint16_t)(2u * c->channels * c->sample_rate * MCS_ZEPHYR_MIC_BLOCK_MS / 1000u),
+        .gain_db = c->gain_db, .mem_slab = &g_mic_slab,
+    };
+    struct dmic_cfg cfg = {
+        .io = { .min_pdm_clk_freq = MCS_ZEPHYR_MIC_CLK_MIN, .max_pdm_clk_freq = MCS_ZEPHYR_MIC_CLK_MAX,
+                .min_pdm_clk_dc = 40, .max_pdm_clk_dc = 60 },
+        .streams = &stream,
+        .channel = { .req_num_streams = 1, .req_num_chan = c->channels },
+    };
+    cfg.channel.req_chan_map_lo = dmic_build_channel_map(0, 0, PDM_CHAN_LEFT);
+    if (c->channels == 2) cfg.channel.req_chan_map_lo |= dmic_build_channel_map(1, 0, PDM_CHAN_RIGHT);
+    int r = dmic_configure(d, &cfg);
+    if (r) return z_rc(r);
+    mic_release(m);
+    r = dmic_trigger(d, DMIC_TRIGGER_START);
+    if (r) return z_rc(r);
+    g_mics[m].on = true;
+    return 0;
+}
+static int z_mic_read(void* ctx, int m, uint8_t* buf, size_t n, uint32_t timeout_ms) {
+    (void)ctx;
+    const struct device* d = mic_of(m);
+    if (!d) return MCS_HAL_ENOTSUP;
+    if (!g_mics[m].on) return MCS_HAL_ERR;            /* not open */
+    size_t done = 0;
+    n &= ~(size_t)1;
+    while (done < n) {
+        if (g_mics[m].pos >= g_mics[m].len) {
+            mic_release(m);
+            void* b; size_t sz;
+            int r = dmic_read(d, 0, &b, &sz, done ? 0 : (int32_t)timeout_ms);
+            if (r == -EAGAIN || r == -ETIMEDOUT || (r && done)) break;   /* nothing (more) yet */
+            if (r) return z_rc(r);
+            g_mics[m].blk = b; g_mics[m].len = sz; g_mics[m].pos = 0;
+        }
+        size_t k = MIN(n - done, g_mics[m].len - g_mics[m].pos);
+        memcpy(buf + done, g_mics[m].blk + g_mics[m].pos, k);
+        g_mics[m].pos += k; done += k;
+    }
+    return (int)done;
+}
+#endif
+#endif
+
 /* ------------------------------------------------------------------ watchdog / clock / system */
 /* Watchdog: alias watchdog0 (fallback: node labels wdt0, wdt, iwdg) */
 #if DT_NODE_EXISTS(DT_ALIAS(watchdog0))
@@ -770,6 +961,19 @@ static uint32_t z_micros(void* ctx) {
 #endif
 }
 static void z_delay_us(void* ctx, uint32_t us) { (void)ctx; k_busy_wait(us); }
+/* Hal.CpuHz: the CPU clock from the devicetree (cpu@0 clock-frequency, or the rate of the clock
+ * it is fed from - nRF54L: hfpll, 128 MHz); the system timer rate only as a last resort, since
+ * it is the CPU clock only for SysTick (nRF52/53 count the 32768 Hz RTC, nRF54L the 1 MHz GRTC). */
+#define Z_CPU0 DT_PATH(cpus, cpu_0)
+static uint32_t z_cpu_hz(void) {
+#if DT_NODE_HAS_PROP(Z_CPU0, clock_frequency)
+    return DT_PROP(Z_CPU0, clock_frequency);
+#elif DT_NODE_HAS_PROP(Z_CPU0, clocks) && DT_NODE_HAS_PROP(DT_CLOCKS_CTLR(Z_CPU0), clock_frequency)
+    return DT_PROP(DT_CLOCKS_CTLR(Z_CPU0), clock_frequency);
+#else
+    return (uint32_t)sys_clock_hw_cycles_per_sec();
+#endif
+}
 static int z_reset(void* ctx) {
     (void)ctx;
 #if defined(CONFIG_REBOOT)
@@ -777,6 +981,21 @@ static int z_reset(void* ctx) {
 #endif
     return MCS_HAL_ENOTSUP;
 }
+/* Hal.Bootloader(): ask MCUboot for serial recovery through Zephyr's boot-mode retention
+ * (CONFIG_RETENTION_BOOT_MODE + chosen zephyr,boot-mode, MCUboot CONFIG_BOOT_SERIAL_BOOT_MODE) -
+ * the XIAO nRF54LM20A V2 release firmware, whose USB serial port the Web Flasher cannot keep
+ * across a reset. A warm reset keeps the retained byte (GPREGRET on the nRF54L). */
+#if defined(CONFIG_RETENTION_BOOT_MODE) && defined(CONFIG_REBOOT)
+#include <zephyr/retention/bootmode.h>
+#define MCS_Z_BOOTLOADER 1
+static int z_bootloader(void* ctx) {
+    (void)ctx;
+    if (bootmode_set(BOOT_MODE_TYPE_BOOTLOADER) != 0) return MCS_HAL_ERR;
+    k_msleep(20);                                 /* let the console flush the answer */
+    sys_reboot(SYS_REBOOT_WARM);
+    return MCS_HAL_ERR;
+}
+#endif
 /* ------------------------------------------------------------------ WS2812 / NeoPixel
  * Through Zephyr's led_strip API on the devicetree node aliased `led-strip`
  * (worldsemi,ws2812-spi / -gpio / -i2s / -rpi_pico-pio, ...; CONFIG_LED_STRIP=y).
@@ -956,17 +1175,17 @@ int mcs_zephyr_fs_init(mcs_zephyr_fs_t* fs, const char* mount_point, const char*
     return fs_statvfs(fs->root, &v) ? MCS_VFS_ENOENT : MCS_VFS_OK;
 }
 
-#if defined(CONFIG_FILE_SYSTEM_LITTLEFS) && FIXED_PARTITION_EXISTS(storage_partition)
+#if defined(CONFIG_FILE_SYSTEM_LITTLEFS) && MCS_Z_PARTITION_EXISTS(storage_partition)
 FS_LITTLEFS_DECLARE_DEFAULT_CONFIG(g_lfs_cfg);
 static struct fs_mount_t g_lfs_mnt = {
     .type = FS_LITTLEFS,
     .fs_data = &g_lfs_cfg,
-    .storage_dev = (void*)FIXED_PARTITION_ID(storage_partition),
+    .storage_dev = (void*)MCS_Z_PARTITION_ID(storage_partition),
     .mnt_point = MCS_ZEPHYR_FS_MOUNT,
 };
 #endif
 int mcs_zephyr_fs_mount(mcs_zephyr_fs_t* fs) {
-#if defined(CONFIG_FILE_SYSTEM_LITTLEFS) && FIXED_PARTITION_EXISTS(storage_partition)
+#if defined(CONFIG_FILE_SYSTEM_LITTLEFS) && MCS_Z_PARTITION_EXISTS(storage_partition)
     struct fs_statvfs v;
     if (fs_statvfs(MCS_ZEPHYR_FS_MOUNT, &v) != 0) {       /* not mounted yet (no fstab automount) */
         int r = fs_mount(&g_lfs_mnt);                      /* formats the partition on first use */
@@ -977,6 +1196,25 @@ int mcs_zephyr_fs_mount(mcs_zephyr_fs_t* fs) {
     (void)fs;
     return MCS_VFS_ENOENT;          /* no `storage` partition or CONFIG_FILE_SYSTEM_LITTLEFS=n */
 #endif
+}
+#endif
+
+/* Native stack guard (CONFIG_THREAD_STACK_INFO): the compiler checks it at every nesting
+ * level and the VM before nested script calls, so deeply nested C# fails with "code is nested
+ * too deeply" instead of an MPU stack-guard fault (HW_STACK_PROTECTION, default on nRF54L). */
+#if defined(CONFIG_THREAD_STACK_INFO)
+#ifndef MCS_ZEPHYR_STACK_RESERVE
+#define MCS_ZEPHYR_STACK_RESERVE 3072        /* bytes kept free; capped at half the thread stack */
+#endif
+bool mcs_port_native_stack_low(void) {
+    char marker;
+    const struct k_thread* t = k_current_get();
+    uintptr_t low = (uintptr_t)t->stack_info.start, size = (uintptr_t)t->stack_info.size;
+    uintptr_t sp = (uintptr_t)&marker;
+    if (!low || !size || sp < low || sp - low >= size) return false;   /* unknown bounds: do not guess */
+    uintptr_t reserve = MCS_ZEPHYR_STACK_RESERVE;
+    if (reserve > size / 2) reserve = size / 2;
+    return sp - low < reserve;
 }
 #endif
 
@@ -991,7 +1229,120 @@ mcs_transport_t mcs_zephyr_console(void) {
     return t;
 }
 
+/* ------------------------------------------------------------------ power
+ * Nordic SoCs (nRF52/53/54L):
+ *   LightSleep  System ON idle: the thread blocks, the kernel idles the CPU (WFI; tickless
+ *               GRTC / RTC), RAM and peripherals stay on. Wake: timeout and/or a GPIO edge
+ *               to the active level (GPIOTE - nRF54L P2 has none, so P2 pins are refused).
+ *   DeepSleep   System OFF (CONFIG_POWEROFF): wake resets the chip. Wake: GPIO level (SENSE)
+ *               on a GPIOTE port, and on nRF54L the GRTC timer (needs a running SYSCOUNTER,
+ *               CONFIG_NRF_GRTC_START_SYSCOUNTER - the DK defconfig sets it).
+ *   Shutdown    System OFF without a wake source (reset / power cycle only).
+ * Other SoCs: Shutdown only, through sys_poweroff() (CONFIG_POWEROFF). */
+#if (defined(CONFIG_SOC_FAMILY_NORDIC_NRF) || defined(CONFIG_SOC_FAMILY_NRF)) && !LETTER_PORTS
+#define MCS_Z_NRF_POWER 1
+#define Z_GTE(n) DT_NODE_HAS_PROP(DT_NODELABEL(gpio##n), gpiote_instance)
+#define Z_ANY_GTE (Z_GTE(0) || Z_GTE(1) || Z_GTE(2) || Z_GTE(3) || Z_GTE(4) || Z_GTE(5) || Z_GTE(6) || Z_GTE(7))
+#if defined(CONFIG_POWEROFF) && defined(CONFIG_NRF_GRTC_TIMER) && defined(CONFIG_NRF_GRTC_START_SYSCOUNTER)
+#include <zephyr/drivers/timer/nrf_grtc_timer.h>
+#define Z_GRTC_WAKE 1
+#else
+#define Z_GRTC_WAKE 0
+#endif
+/* a pin whose port can raise interrupts / SENSE: with `gpiote-instance` properties (nRF54L and
+ * newer devicetrees) exactly those ports, else every enabled port */
+static bool nrf_wake_pin_ok(int pin) {
+    if (!port_of(pin) || !device_is_ready(port_of(pin))) return false;
+#if Z_ANY_GTE
+    static const bool irq[] = { Z_GTE(0), Z_GTE(1), Z_GTE(2), Z_GTE(3), Z_GTE(4), Z_GTE(5), Z_GTE(6), Z_GTE(7) };
+    return (unsigned)(pin >> 5) < ARRAY_SIZE(irq) && irq[pin >> 5];
+#else
+    return true;
+#endif
+}
+static struct gpio_callback g_wake_cb;
+static K_SEM_DEFINE(g_wake_sem, 0, 1);
+static void wake_isr(const struct device* port, struct gpio_callback* cb, gpio_port_pins_t pins) {
+    (void)port; (void)pins;
+    cb->pin_mask = 0;                       /* one wake is enough; the thread disarms the pin */
+    k_sem_give(&g_wake_sem);
+}
+static int nrf_light_sleep(uint32_t ms, int pin, int high) {
+    const struct device* d = pin >= 0 ? port_of(pin) : NULL;
+    gpio_pin_t n = (gpio_pin_t)(pin & 31);
+    k_sem_reset(&g_wake_sem);
+    if (d) {
+        gpio_init_callback(&g_wake_cb, wake_isr, BIT(n));
+        int r = gpio_add_callback(d, &g_wake_cb);
+        if (r) return z_rc(r);
+        /* an edge (GPIOTE IN event), not a level: a held level would re-raise the interrupt
+         * until the thread runs; the level check after arming covers an input already active */
+        r = gpio_pin_interrupt_configure(d, n, high ? GPIO_INT_EDGE_RISING : GPIO_INT_EDGE_FALLING);
+        if (r) { gpio_remove_callback(d, &g_wake_cb); return z_rc(r); }
+        if (gpio_pin_get_raw(d, n) == (high ? 1 : 0)) k_sem_give(&g_wake_sem);
+    }
+    (void)k_sem_take(&g_wake_sem, ms ? K_MSEC(ms) : K_FOREVER);
+    if (d) {
+        (void)gpio_pin_interrupt_configure(d, n, GPIO_INT_DISABLE);
+        (void)gpio_remove_callback(d, &g_wake_cb);
+    }
+    return 0;
+}
 #if defined(CONFIG_POWEROFF)
+static int nrf_system_off(uint32_t ms, int pin, int high) {
+    const struct device* d = pin >= 0 ? port_of(pin) : NULL;
+    gpio_pin_t n = (gpio_pin_t)(pin & 31);
+    /* an input already at the wake level would wake (reset) the chip at once */
+    if (d && gpio_pin_get_raw(d, n) == (high ? 1 : 0)) return MCS_HAL_EBUSY;
+    unsigned key = irq_lock();              /* no level-interrupt storm before System OFF */
+    if (d) {
+        int r = gpio_pin_interrupt_configure(d, n, high ? GPIO_INT_LEVEL_HIGH : GPIO_INT_LEVEL_LOW);
+        if (r) { irq_unlock(key); return z_rc(r); }
+    }
+#if Z_GRTC_WAKE
+    if (ms) {
+        int r = z_nrf_grtc_wakeup_prepare((uint64_t)ms * 1000u);
+        if (r) {
+            if (d) (void)gpio_pin_interrupt_configure(d, n, GPIO_INT_DISABLE);
+            irq_unlock(key);
+            return r == -EINVAL ? MCS_HAL_EINVAL : z_rc(r);    /* -EINVAL: shorter than the wake latency */
+        }
+    }
+#else
+    (void)ms;
+#endif
+#if defined(CONFIG_HWINFO)
+    (void)hwinfo_clear_reset_cause();       /* the next boot reports the wake, not an old reset */
+#endif
+    sys_poweroff();                         /* does not return */
+    irq_unlock(key);
+    return MCS_HAL_ERR;
+}
+#endif
+static int z_power_validate(void* ctx, int mode, uint32_t ms, int pin, int high) {
+    (void)ctx; (void)high;
+    if (pin < -1) return MCS_HAL_EINVAL;
+    if (pin >= 0 && !nrf_wake_pin_ok(pin)) return MCS_HAL_EINVAL;
+    switch (mode) {
+    case 0: case MCS_POWER_LIGHT: return 0;
+#if defined(CONFIG_POWEROFF)
+    case MCS_POWER_DEEP: return ms && !Z_GRTC_WAKE ? MCS_HAL_ENOTSUP : 0;
+    case MCS_POWER_SHUTDOWN: return !ms && pin < 0 ? 0 : MCS_HAL_ENOTSUP;
+#endif
+    default: return MCS_HAL_ENOTSUP;
+    }
+}
+static int z_power_enter(void* ctx, int mode, uint32_t ms, int pin, int high) {
+    int rc = z_power_validate(ctx, mode, ms, pin, high);
+    if (rc < 0) return rc;
+    if (mode == MCS_POWER_LIGHT) return nrf_light_sleep(ms, pin, high);
+#if defined(CONFIG_POWEROFF)
+    if (mode == MCS_POWER_DEEP) return nrf_system_off(ms, pin, high);
+    if (mode == MCS_POWER_SHUTDOWN) return nrf_system_off(0, -1, 0);
+#endif
+    return MCS_HAL_ENOTSUP;
+}
+#elif defined(CONFIG_POWEROFF)
 static int z_power_validate(void* ctx, int mode, uint32_t ms, int pin, int high) {
     (void)ctx; (void)high;
     return mode == MCS_POWER_SHUTDOWN && !ms && pin < 0 ? 0 : MCS_HAL_ENOTSUP;
@@ -1007,7 +1358,15 @@ static int z_power_enter(void* ctx, int mode, uint32_t ms, int pin, int high) {
 void mcs_zephyr_hal_init(mcs_hal_t* hal, const mcs_zephyr_cfg_t* cfg) {
     if (cfg) g_cfg = *cfg;
     memset(hal, 0, sizeof *hal);
+#if defined(MCS_Z_NRF_POWER)
+    hal->power_modes = hal->power_timer_modes = hal->power_pin_modes = MCS_POWER_LIGHT;
 #if defined(CONFIG_POWEROFF)
+    hal->power_modes |= MCS_POWER_DEEP | MCS_POWER_SHUTDOWN;
+    hal->power_pin_modes |= MCS_POWER_DEEP;
+    if (Z_GRTC_WAKE) hal->power_timer_modes |= MCS_POWER_DEEP;
+#endif
+    hal->power_validate = z_power_validate; hal->power_enter = z_power_enter;
+#elif defined(CONFIG_POWEROFF)
     hal->power_modes = MCS_POWER_SHUTDOWN;
     hal->power_validate = z_power_validate; hal->power_enter = z_power_enter;
 #endif
@@ -1065,6 +1424,12 @@ void mcs_zephyr_hal_init(mcs_hal_t* hal, const mcs_zephyr_cfg_t* cfg) {
     hal->i2s_read = z_i2s_read;
     hal->i2s_close = z_i2s_close;
 #endif
+#ifdef MCS_Z_MIC
+    hal->mic_open = z_mic_open;
+    hal->mic_read = z_mic_read;
+    hal->mic_close = z_mic_close;
+    hal->mic_count = mic_count();
+#endif
 #ifdef MCS_Z_WDT
     hal->wdt_start = z_wdt_start;
     hal->wdt_feed = z_wdt_feed;
@@ -1074,11 +1439,20 @@ void mcs_zephyr_hal_init(mcs_hal_t* hal, const mcs_zephyr_cfg_t* cfg) {
     hal->micros = z_micros;
     hal->delay_us = z_delay_us;
     hal->reset = z_reset;
+#ifdef MCS_Z_BOOTLOADER
+    hal->bootloader = z_bootloader;
+#endif
     hal->unique_id = z_unique_id;
 #ifdef Z_HAS_LEDSTRIP
     mcs_driver_register_default(&z_ws2812);       /* "ws2812" driver on the led-strip alias */
 #endif
-    hal->cpu_hz = (uint32_t)sys_clock_hw_cycles_per_sec();
+    hal->cpu_hz = z_cpu_hz();
+#ifdef MCS_Z_NPM1300_CHARGER
+    mcs_zephyr_npm1300_register();                /* "charger" driver (not part of MicroCS's HAL) */
+#endif
+#ifdef MCS_Z_IMU
+    mcs_zephyr_imu_register();                    /* "imu" driver (not part of MicroCS's HAL) */
+#endif
 #if MCS_ENABLE_BLE
     mcs_ble_set(mcs_zephyr_ble());                /* C# Ble ... on the Zephyr host (CONFIG_MICROCS_BLE) */
 #endif
@@ -1093,8 +1467,14 @@ static int zfl_prog(mcs_flash_t* f, uint32_t addr, const void* buf, uint32_t n) 
     return flash_area_write((const struct flash_area*)((mcs_zephyr_flash_t*)f->ctx)->fa, addr, buf, n) ? MCS_FLASH_EPROG : 0;
 }
 static int zfl_erase(mcs_flash_t* f, uint32_t block) {
-    return flash_area_erase((const struct flash_area*)((mcs_zephyr_flash_t*)f->ctx)->fa, block * f->block_size, f->block_size)
-        ? MCS_FLASH_EPROG : 0;
+    const struct flash_area* fa = (const struct flash_area*)((mcs_zephyr_flash_t*)f->ctx)->fa;
+#if ZEPHYR_VERSION_CODE >= ZEPHYR_VERSION(3, 7, 0)
+    /* flatten = erase on NOR flash, fill with the erase value (0xFF) on memories that have no
+     * erase operation (nRF54L RRAM, MRAM, FRAM) - TinyFS / YAFFS2 expect erased blocks */
+    return flash_area_flatten(fa, block * f->block_size, f->block_size) ? MCS_FLASH_EPROG : 0;
+#else
+    return flash_area_erase(fa, block * f->block_size, f->block_size) ? MCS_FLASH_EPROG : 0;
+#endif
 }
 int mcs_zephyr_flash_area_init(mcs_zephyr_flash_t* d, int area_id) {
     const struct flash_area* fa;

@@ -42,7 +42,8 @@ ESP32 digital-only pin can be valid for light sleep but rejected for deep sleep.
 | Arduino-ESP32 core 3.x (IDF 5) | Same shared SDK adapter and SoC guards | Same | Unsupported |
 | pico-sdk, RP2040 / RP2350 (including W / Zero boards) | SDK `sleep_ms` / WFE CPU idle; timer and GPIO **sampled every ~1 ms** | Not exposed | Not exposed |
 | STM32 with Cube `HAL_PWR_MODULE_ENABLED` and SLEEP support | CPU SLEEP/WFI, live HAL tick; GPIO **sampled on interrupts/ticks** | F4/L4/G4 only: standby, **PA0 / WKUP1, high only**, no timer wrapper | L4 only: hardware shutdown, same PA0/high requirement |
-| Zephyr | Not exposed; the kernel manages idle power policy | Not exposed | `sys_poweroff()` only with `CONFIG_POWEROFF`; wake/reset is board-specific, no portable pin/timer wrapper |
+| Zephyr, Nordic nRF52/53/54L | System ON idle (thread blocks, kernel idles the CPU, RAM/peripherals on); timer and GPIO **edge** wake on GPIOTE ports (nRF54L: P0/P1/P3) | `CONFIG_POWEROFF`: System OFF; GPIO **level** wake on GPIOTE ports, GRTC timer wake on nRF54L only | `CONFIG_POWEROFF`: System OFF, reset/power cycle only |
+| Zephyr, other SoCs | Not exposed; the kernel manages idle power policy | Not exposed | `sys_poweroff()` only with `CONFIG_POWEROFF`; wake/reset is board-specific, no portable pin/timer wrapper |
 | Other Arduino, template, custom HAL, Cortex-M demo | Only if the application fills the v4 callbacks/masks | Same | Same |
 | Host simulator (`--sim`) | Records request and advances virtual board time | Records request and **returns**, no reset | Records request and **returns**, no poweroff |
 
@@ -94,6 +95,13 @@ sources, arms the requested ones, and clears its sources after light wake or an 
 Do not mix it with independently managed ULP/touch/UART wake configurations. An already
 active wake level can cause immediate wake or an SDK sleep-rejected error. SDK errors
 propagate as hardware exceptions; a rejected pin/mode does not start sleeping.
+
+Nordic System OFF (Zephyr): `DeepSleep` refuses a wake input that is already at its active
+level (it would reset the chip at once) with a busy error; GRTC timeouts shorter than the wake
+latency (about 1-2 ms) are rejected. Configure the wake pin with `GPIO.Mode` first - System OFF
+keeps its pull. Light-sleep wake is an edge, so an input that is already active returns
+immediately. RAM is not retained in System OFF; the next boot reports the wake as its reset
+cause.
 
 Do not put an unconditional deep-sleep/shutdown call in `/boot.cs`, `/main.cs` or a
 repeating startup job: wake runs the firmware boot sequence again and can create a

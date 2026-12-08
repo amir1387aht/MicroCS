@@ -15,9 +15,25 @@ import urllib.request
 
 
 def expected_assets(tag, boards):
+    """{release file name: board id} of every Web Flasher image of release `tag`."""
     if not re.fullmatch(r"v\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?", tag):
         raise ValueError(f"Unsupported release tag: {tag!r}")
-    return {f"microcs-{tag[1:]}-{b['id']}.{b['extension']}": b['id'] for b in boards}
+    names = {f"microcs-{tag[1:]}-{b['id']}.{b['extension']}": b['id'] for b in boards}
+    names.update({name: b for name, (b, _) in asset_variants(tag, boards).items()})
+    return names
+
+
+def asset_variants(tag, boards):
+    """Second images of a board, {file name: (board id, variant)}: the SWD first install of the
+    XIAO nRF54LM20A V2 (MCUboot + MicroCS from 0x0) is microcs-<v>-xiao_nrf54lm20a_v2-full.bin."""
+    out = {}
+    for b in boards:
+        variant = (b.get('swd') or {}).get('variant')
+        if variant:
+            if not re.fullmatch(r"[a-z0-9]+", variant):
+                raise ValueError(f"Bad asset variant for {b['id']}: {variant!r}")
+            out[f"microcs-{tag[1:]}-{b['id']}-{variant}.{b['extension']}"] = (b['id'], variant)
+    return out
 
 
 def api(path, repo):
@@ -63,6 +79,7 @@ def sync(destination, repo, limit=3):
         tag = release['tag_name']
         try:
             names = expected_assets(tag, boards)
+            variants = asset_variants(tag, boards)
         except ValueError:
             if release['id'] == latest['id']:
                 raise
@@ -100,7 +117,10 @@ def sync(destination, repo, limit=3):
             if official and official != f'sha256:{digest}':
                 raise ValueError(f'GitHub digest mismatch: {name}')
             target.write_bytes(data)
-            assets.append(dict(board=names[name], name=name, path=path.as_posix(), size=size, sha256=digest, downloadUrl=url))
+            entry = dict(board=names[name], name=name, path=path.as_posix(), size=size, sha256=digest, downloadUrl=url)
+            if name in variants:
+                entry['variant'] = variants[name][1]
+            assets.append(entry)
         if not assets and release['id'] == latest['id']:
             raise ValueError('Latest release has no recognized firmware; refusing stale deployment')
         if assets:

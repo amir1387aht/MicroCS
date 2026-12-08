@@ -1,0 +1,26 @@
+/* Files on the XIAO nRF54LM20A's 8 MB PY25Q64 SPI-NOR flash (SPI00) instead of RRAM - V1 boards
+ * (the V2 board has a different chip). Applied after boards/xiao_nrf54lm20a_nrf54lm20a_cpuapp.overlay:
+ *   west build -b xiao_nrf54lm20a/nrf54lm20a/cpuapp microcs/ports/zephyr/example -- \
+ *       -DEXTRA_DTC_OVERLAY_FILE=xiao_nrf54lm20a-extflash.overlay -DEXTRA_CONF_FILE=xiao_nrf54lm20a-extflash.conf
+ * Zephyr's board file already describes the chip (jedec-id, SFDP, hold/wp pins); only `status`
+ * changes. The 996 KB RRAM file system partition is removed: copy your files over first. */
+/delete-node/ &storage_partition;
+
+&spi00 {
+	status = "okay";
+};
+
+&py25q64 {
+	status = "okay";
+
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		storage_partition: partition@0 {
+			label = "storage";
+			reg = <0x0 0x800000>;
+		};
+	};
+};

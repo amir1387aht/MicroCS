@@ -62,8 +62,40 @@ export async function assertUnsecuredEsp(loader, board) {
       "Secure Boot, flash encryption or secure download mode is enabled. Public firmware cannot be installed safely. Nothing was erased.",
     );
 }
-export function assetFor(release, board) {
-  return release.assets.find((a) => a.board === board.id);
+// One release asset per board and method: boards whose SWD install takes a different file
+// (a raw MCUboot + MicroCS image) name it with board.swd.variant ("-full.bin").
+export function assetFor(release, board, method) {
+  const variant = method === "swd" ? board.swd?.variant : undefined;
+  return release.assets.find((a) => a.board === board.id && (a.variant || undefined) === variant);
+}
+// WebUSB device chooser filter for CMSIS-DAP v2 debuggers (tools/flasher/swd.js): Seeed (the
+// XIAO nRF54LM20A's SAMD11 bridge, XIAO DAPLink), Arm DAPLink / Mbed, Raspberry Pi Debug Probe,
+// Keil, pid.codes test probes. Any CMSIS-DAP v2 probe works; this only keeps other USB devices out.
+export const SWD_USB_FILTERS = [
+  { vendorId: 0x2886 },
+  { vendorId: 0x0d28 },
+  { vendorId: 0x2e8a },
+  { vendorId: 0xc251 },
+  { vendorId: 0x1209 },
+];
+// nRF54LM20A image programmed from 0x0 over SWD: an Arm vector table (initial stack in the 511 KB
+// of RAM, reset handler inside the image), within the firmware area below the file system. Same
+// rules as tools/check_nrf54_image.py --raw.
+export const NRF54LM20_RAM = [0x20000000, 0x20000000 + 511 * 1024];
+export function validateRawNrf(bytes, board) {
+  if (bytes.length < 8 || bytes.length > board.swd.limit)
+    throw new Error("Firmware does not fit the firmware area below the file system.");
+  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const sp = v.getUint32(0, true),
+    pc = v.getUint32(4, true);
+  if (sp <= NRF54LM20_RAM[0] || sp > NRF54LM20_RAM[1] || sp % 8 || !(pc & 1) || pc - 1 >= bytes.length)
+    throw new Error("Invalid nRF54 vector table: not an image that starts at 0x0.");
+  if (board.swd.mcubootAt) {
+    const at = board.swd.mcubootAt,
+      info = parseMcubootImage(bytes.subarray(at));
+    if (info.headerSize !== board.headerSize || bytes.length - at > board.capacity)
+      throw new Error("The MicroCS image inside the full firmware does not match the board's slot 0.");
+  }
 }
 export async function verifyAsset(buffer, asset) {
   if (buffer.byteLength !== asset.size || !asset.size)
@@ -77,8 +109,55 @@ export async function verifyAsset(buffer, asset) {
     throw new Error("Firmware checksum mismatch. Nothing was erased.");
   return new Uint8Array(buffer);
 }
-export function validateImage(bytes, board) {
-  if (board.family === "ESP32") {
+// MCUboot image (imgtool sign): 32-byte header, image, protected TLVs, TLV area with the
+// SHA-256 of header + image + protected TLVs. Same rules as tools/check_nrf54_image.py.
+export function parseMcubootImage(bytes) {
+  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes.length < 40 || v.getUint32(0, true) !== 0x96f3b83d)
+    throw new Error("Not an MCUboot image (bad header magic).");
+  const hdr = v.getUint16(8, true),
+    prot = v.getUint16(10, true),
+    size = v.getUint32(12, true);
+  let off = hdr + size;
+  if (hdr < 32 || off + 4 > bytes.length) throw new Error("Truncated MCUboot image.");
+  if (prot) {
+    if (v.getUint16(off, true) !== 0x6908 || v.getUint16(off + 2, true) !== prot || off + prot + 4 > bytes.length)
+      throw new Error("Invalid MCUboot protected TLV area.");
+    off += prot;
+  }
+  const hashed = off;
+  if (v.getUint16(off, true) !== 0x6907) throw new Error("MCUboot image has no TLV area.");
+  const end = off + v.getUint16(off + 2, true);
+  if (end !== bytes.length) throw new Error("MCUboot TLV area does not end the image.");
+  let hash = null;
+  for (let p = off + 4; p < end; ) {
+    if (p + 4 > end) throw new Error("Invalid MCUboot TLV entry.");
+    const type = v.getUint16(p, true),
+      len = v.getUint16(p + 2, true);
+    if (p + 4 + len > end) throw new Error("Invalid MCUboot TLV entry.");
+    if (type === 0x10 && len === 32) hash = bytes.slice(p + 4, p + 36);
+    p += 4 + len;
+  }
+  if (!hash) throw new Error("MCUboot image has no SHA-256 TLV.");
+  const version = `${bytes[20]}.${bytes[21]}.${v.getUint16(22, true)}`;
+  return { headerSize: hdr, imageSize: size, hashed, hash, version };
+}
+// The SHA-256 TLV must be the hash of the image - MCUboot reports this value after the upload.
+export async function verifyMcubootImage(bytes) {
+  const info = parseMcubootImage(bytes);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes.slice(0, info.hashed)));
+  if (digest.some((b, i) => b !== info.hash[i]))
+    throw new Error("MCUboot image hash does not match its contents. Nothing was written.");
+  return info;
+}
+export function validateImage(bytes, board, method) {
+  if (board.family === "NRF" && method === "swd") validateRawNrf(bytes, board);
+  else if (board.family === "NRF") {
+    const info = parseMcubootImage(bytes);
+    if (bytes.length > board.capacity) throw new Error("Firmware does not fit MCUboot's slot 0.");
+    if (info.headerSize !== board.headerSize)
+      throw new Error("MCUboot image header does not match the selected board.");
+  } else if (board.family === "ESP32") {
     // Offsets from esptool target definitions; merged release images still flash at 0.
     const offset = board.bootOffset;
     if (bytes.length < offset + 24 || bytes[offset] !== 0xe9)

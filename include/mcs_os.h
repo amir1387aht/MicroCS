@@ -65,6 +65,8 @@ unsigned mcs_os_irq_lock(void);
 void mcs_os_irq_unlock(unsigned key);
 /* non-zero when the OS runs threads on more than one core */
 int mcs_os_smp(void);
+/* identity of the calling thread, only for equality tests (never 0 on a thread) */
+uintptr_t mcs_os_thread_id(void);
 
 #endif /* MCS_ENABLE_THREADS */
 

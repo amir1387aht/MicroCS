@@ -88,7 +88,7 @@ to save ~12 KB of flash; `List<T>` methods such as `Find`, `ForEach`, `Exists`, 
 | Type | Kind | Properties | Methods | Notes |
 |---|---|---|---|---|
 | **Power** | static | `WakePin` `WakeHigh` | `Sleep(·)` `SetWakePin(·, ·)` `ClearWakePin()` `LightSleep(…)` `DeepSleep(…)` `Shutdown()` | capability-gated hardware modes; [power management](POWER.md) |
-| **Hal** | static | `Board` `Micros` `UniqueId` `CpuHz` `DroppedEvents` | `Has(·)` `Poll()` `Run(…)` `DelayMicroseconds(·)` `Reset()` `OnEvent(·, ·)` `Post(…)` `Options(…)` | consts `Board`, `ApiVersion` |
+| **Hal** | static | `Board` `Micros` `UniqueId` `CpuHz` `DroppedEvents` | `Has(·)` `Poll()` `Run(…)` `DelayMicroseconds(·)` `Reset()` `Bootloader()` `OnEvent(·, ·)` `Post(…)` `Options(…)` | consts `Board`, `ApiVersion` |
 | **GPIO** | static | — | `Configure(·, ·)` `Mode(·, ·)` `Write(·, ·)` `Read(·)` `Toggle(·)` `Pin(·)` `OnChange(·, ·, ·)` `Off(·)` `PulseIn(…)` | consts `Input Output InputPullUp InputPullDown OpenDrain Analog Rising Falling Both`, `PullDefault PullNone PullUp PullDown PullBoth`, `SpeedDefault SpeedLow SpeedMedium SpeedHigh SpeedVeryHigh`; `Configure(pin, GpioConfig)` ([settings](PERIPHERALS.md)) |
 | **RotaryEncoder** | instance | `Backend` `Position` `ButtonPressed` | `Reset(…)` `Dispose()` | `new RotaryEncoder(a, b[, steps = 4, button = -1, reverse = false])`; [quadrature encoders](ENCODER.md) |
 | **Pin** | instance | `Value` `Number` | `Write(·)` `Read()` `Toggle()` `High()` `Low()` `SetMode(·)` `OnChange(·, ·)` `Configure(·)` | `new Pin(pin[, mode or GpioConfig])`; pin = number or name (`"PA5"`, `"GPIO21"`, `"LED"`) |
@@ -102,6 +102,7 @@ to save ~12 KB of flash; `List<T>` methods such as `Find`, `ForEach`, `Exists`, 
 | **PWM** | static | — | `Configure(·, ·)` `Set(·, ·, ·)` `SetPermille(·, ·, ·)` `SetPulse(·, ·, ·)` `Servo(…)` `Tone(·, ·)` `Stop(·)` | duty for `Set` is 0.0–1.0 |
 | **Timer** | static | — | `Start(·, ·, ·)` `Once(·, ·, ·)` `Stop(·)` | periods in microseconds |
 | **I2S** | static | — | `Open(…)` `Write(…)` `Read(…)` `WriteSamples(…)` `ReadSamples(…)` `Close(·)` | consts `Tx Rx Duplex` |
+| **Microphone** | static | `Count` | `Open(…)` `Read(…)` `ReadBytes(…)` `Level(…)` `Close(·)` | PDM microphones, 16-bit PCM; `Hal.Has("Microphone")` |
 | **QSPI** | static | — | `Open(…)` `Command(…)` `Read(…)` `Write(…)` `Transfer(·, ·, ·, ·, ·, ·, ·, ·, ·)` `ReadAsync(…)` `WriteAsync(…)` | address `-1` = no address phase |
 | **CanConfig** | instance | `Bitrate` `Tx` `Rx` `Mode` | `Set(·, ·)` `Get(·)` `Reset()` `ToString()` | native CAN settings; [CAN](CAN.md) |
 | **CAN** | static | — | `Open(…)` `OpenMcp2515(…)` `Close(·)` `Send(…)` `Receive(…)` `OnReceive(·, ·)` | classic CAN / MCP2515; [setup and support](CAN.md) |
@@ -207,4 +208,4 @@ its values are tagged ints, so `IndexOf(s, StringComparison.Ordinal)` is never t
 File enums: `FileMode` (`CreateNew`, `Create`, `Open`, `OpenOrCreate`, `Truncate`, `Append`),
 `FileAccess` (`Read`, `Write`, `ReadWrite`), `SeekOrigin` (`Begin`, `Current`, `End`).
 
-_1457 members in 119 tables._
+_1464 members in 120 tables._

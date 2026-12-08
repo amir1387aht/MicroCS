@@ -122,6 +122,31 @@ run_sim mcs "mount -t hostfs -o fs=$ROOT/tests /host" "mount -t hostfs -o fs=$W 
     { echo "FAIL NuttX native stack guard"; tail -n 40 "$W/raw_stack.txt"; exit 1; }
 echo "PASS NuttX native stack guard (source, image, XIP)"
 
+# Flat build: every `mcs` run shares one copy of the program's globals and nothing is freed
+# when it ends. Runs after a failed run, after `--shell` and after a compile error must
+# behave like the first; the default File root (NSH's working directory /) must work;
+# source nested too deeply is a compile error, not a stack overflow (no stack guard).
+awk 'BEGIN { printf "int x = "; for (i = 0; i < 100000; i++) printf "("; printf "1"; for (i = 0; i < 100000; i++) printf ")"; print ";" }' > "$W/deep.cs"
+printf 'int y = 1; int x = 0' > "$W/chain.cs"; awk 'BEGIN { for (i = 0; i < 100000; i++) printf " + y"; print ";" }' >> "$W/chain.cs"
+echo 'Console.WriteLine("AFTER_DEEP");' > "$W/after.cs"
+echo 'var s = Console.ReadLine(); Console.WriteLine("RL " + s);' > "$W/readline.cs"
+echo 'Console.WriteLine("ROOT " + File.Exists("/stage/deep.cs"));' > "$W/root.cs"
+echo 'Console.WriteLine("LAST_RUN_OK");' > "$W/last.cs"
+# NSH's working directory is /: the default File root of the last two runs
+run_sim mcs "mount -t hostfs -o fs=$ROOT/tests /host" "mount -t hostfs -o fs=$W /stage" \
+    "mcs /host/nuttx/does_not_exist.cs" "mcs /host/nuttx/does_not_exist.cs" \
+    "mcs /stage/deep.cs" "mcs /stage/chain.cs" "mcs /stage/after.cs" \
+    "mcs --shell --no-boot" "quit" \
+    "mcs /stage/readline.cs" "typed line" \
+    "cd /" "mcs /stage/root.cs" "mcs /stage/last.cs" > "$W/raw_rerun.txt"
+ok=1
+[ "$(grep -c 'nested too deeply' "$W/raw_rerun.txt")" -ge 2 ] || { echo "FAIL: deep source did not give a compile error"; ok=0; }
+for m in '^AFTER_DEEP$' '^RL typed line$' '^ROOT True$' '^LAST_RUN_OK$'; do
+    grep -q "$m" "$W/raw_rerun.txt" || { echo "FAIL: missing '$m'"; ok=0; }
+done
+[ $ok = 1 ] || { tail -n 40 "$W/raw_rerun.txt"; exit 1; }
+echo "PASS NuttX repeated runs (fresh globals, ReadLine after --shell, / root, nesting limit)"
+
 if [ "${NUTTX_SMP:-0}" = 1 ]; then
     mkconfig mcssmp smp
     build mcssmp

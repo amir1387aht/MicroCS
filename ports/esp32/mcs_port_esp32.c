@@ -1069,18 +1069,30 @@ static int e_timer_stop(void* ctx, int i) {
 
 /* ------------------------------------------------------------------ I2S */
 #if SOC_I2S_SUPPORTED
+/* ESP-IDF 6 dropped SOC_I2S_NUM (i2s_new_channel() rejects a port the chip
+ * lacks) and the i2s_port_t enum (ports are plain ints). */
+#ifdef SOC_I2S_NUM
+#define MCS_ESP_I2S_PORTS ((int)SOC_I2S_NUM)
+#else
+#define MCS_ESP_I2S_PORTS 2
+#endif
+#if ESP_IDF_VERSION_MAJOR >= 6
+#define MCS_ESP_I2S_PORT(b) (b)
+#else
+#define MCS_ESP_I2S_PORT(b) ((i2s_port_t)(b))
+#endif
 static i2s_chan_handle_t g_i2s_tx[2], g_i2s_rx[2];
 static int e_i2s_close(void* ctx, int bus) {
     (void)ctx;
-    if (bus < 0 || bus >= (int)SOC_I2S_NUM || bus > 1) return MCS_HAL_ENOTSUP;
+    if (bus < 0 || bus >= MCS_ESP_I2S_PORTS || bus > 1) return MCS_HAL_ENOTSUP;
     if (g_i2s_tx[bus]) { i2s_channel_disable(g_i2s_tx[bus]); i2s_del_channel(g_i2s_tx[bus]); g_i2s_tx[bus] = NULL; }
     if (g_i2s_rx[bus]) { i2s_channel_disable(g_i2s_rx[bus]); i2s_del_channel(g_i2s_rx[bus]); g_i2s_rx[bus] = NULL; }
     return 0;
 }
 static int e_i2s_open(void* ctx, int bus, const mcs_i2s_cfg_t* c) {
-    if (bus < 0 || bus >= (int)SOC_I2S_NUM || bus > 1 || g_cfg.i2s[bus].bclk < 0) return MCS_HAL_ENOTSUP;
+    if (bus < 0 || bus >= MCS_ESP_I2S_PORTS || bus > 1 || g_cfg.i2s[bus].bclk < 0) return MCS_HAL_ENOTSUP;
     e_i2s_close(ctx, bus);
-    i2s_chan_config_t cc = I2S_CHANNEL_DEFAULT_CONFIG((i2s_port_t)bus, I2S_ROLE_MASTER);
+    i2s_chan_config_t cc = I2S_CHANNEL_DEFAULT_CONFIG(MCS_ESP_I2S_PORT(bus), I2S_ROLE_MASTER);
     esp_err_t e = i2s_new_channel(&cc, (c->direction & MCS_I2S_TX) ? &g_i2s_tx[bus] : NULL,
                                   (c->direction & MCS_I2S_RX) ? &g_i2s_rx[bus] : NULL);
     if (e != ESP_OK) return esp_rc(e);
@@ -1202,12 +1214,25 @@ static int con_usb_read(void* ud, uint8_t* buf, size_t n, uint32_t timeout_ms) {
     int r = usb_serial_jtag_read_bytes(buf, n, ms_ticks(timeout_ms));
     return r < 0 ? 0 : r;
 }
+/* Output is dropped only when no host reads it. A host that reads slowly (Studio
+ * while a GUI application prints, worker lines hex-framed to twice their size) used
+ * to lose bytes after one 50 ms stall - among them the shell's \x04OK / \x04ERR
+ * replies, so Studio waited, timed out and reported a delete or an upload as failed
+ * that had in fact happened. */
+#ifndef MCS_ESP32_USB_WRITE_STALL_MS
+#define MCS_ESP32_USB_WRITE_STALL_MS 1000
+#endif
 static void con_usb_write(void* ud, const char* s, size_t n) {
     (void)ud;
+    uint32_t stalled = 0;
     while (n) {
         int w = usb_serial_jtag_write_bytes(s, n, ms_ticks(50));
-        if (w <= 0) return;           /* host not listening: drop */
-        s += w; n -= (size_t)w;
+        if (w > 0) { s += w; n -= (size_t)w; stalled = 0; continue; }
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 0)
+        if (!usb_serial_jtag_is_connected()) return;       /* nobody listening: drop */
+#endif
+        stalled += 50;
+        if (stalled >= MCS_ESP32_USB_WRITE_STALL_MS) return;  /* host attached but not reading */
     }
 }
 #endif

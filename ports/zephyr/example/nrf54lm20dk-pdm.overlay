@@ -1,0 +1,58 @@
+/* An external PDM microphone on the nRF54LM20 DK (C# Microphone 0):
+ *   west build -b nrf54lm20dk/nrf54lm20a/cpuapp microcs/ports/zephyr/example -- \
+ *       -DEXTRA_DTC_OVERLAY_FILE=nrf54lm20dk-pdm.overlay -DEXTRA_CONF_FILE=overlay-microphone.conf
+ *   CLK P1.23 (a clock pin, as Zephyr's nRF54LM20 DK DMIC test uses), DIN P1.24, 3.3 V / GND
+ *   from the DK header; SEL/LR to GND = left channel (what Microphone.Open(0, rate) reads).
+ * P1.23 was the I2C SCL of nrf54lm20dk_nrf54lm20_common.dtsi: I2C21 moves to SDA P1.13,
+ * SCL P1.14. Not together with nrf54lm20dk-tdm.overlay (TDM SCK is P1.23 too). */
+/ {
+	aliases {
+		mcs-mic0 = &pdm20;
+	};
+};
+
+&pinctrl {
+	pdm20_mcs_default: pdm20_mcs_default {
+		group1 {
+			psels = <NRF_PSEL(PDM_CLK, 1, 23)>,
+				<NRF_PSEL(PDM_DIN, 1, 24)>;
+		};
+	};
+
+	pdm20_mcs_sleep: pdm20_mcs_sleep {
+		group1 {
+			psels = <NRF_PSEL(PDM_CLK, 1, 23)>,
+				<NRF_PSEL(PDM_DIN, 1, 24)>;
+			low-power-enable;
+		};
+	};
+
+	i2c21_mcs_pdm_default: i2c21_mcs_pdm_default {
+		group1 {
+			psels = <NRF_PSEL(TWIM_SDA, 1, 13)>,
+				<NRF_PSEL(TWIM_SCL, 1, 14)>;
+			bias-pull-up;
+		};
+	};
+
+	i2c21_mcs_pdm_sleep: i2c21_mcs_pdm_sleep {
+		group1 {
+			psels = <NRF_PSEL(TWIM_SDA, 1, 13)>,
+				<NRF_PSEL(TWIM_SCL, 1, 14)>;
+			low-power-enable;
+		};
+	};
+};
+
+&pdm20 {
+	status = "okay";
+	pinctrl-0 = <&pdm20_mcs_default>;
+	pinctrl-1 = <&pdm20_mcs_sleep>;
+	pinctrl-names = "default", "sleep";
+	clock-source = "PCLK32M";
+};
+
+&i2c21 {
+	pinctrl-0 = <&i2c21_mcs_pdm_default>;
+	pinctrl-1 = <&i2c21_mcs_pdm_sleep>;
+};

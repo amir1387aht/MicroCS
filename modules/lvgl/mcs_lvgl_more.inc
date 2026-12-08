@@ -15,36 +15,7 @@ typedef int32_t lvb_coord_t;
 typedef lv_coord_t lvb_coord_t;
 #endif
 
-enum { SL_CHART_X = 1, SL_CHART_Y, SL_GRID_COL, SL_GRID_ROW, SL_STYLE_COL, SL_STYLE_ROW, SL_OSTYLE_COL, SL_OSTYLE_ROW,
-       SL_CAL, SL_CANVAS, SL_TRANS, SL_SUBJ_STR, SL_SUBJ_PREV, SL_SUBJ_PTR };
-
-static lvb_slot_t* slot_find(lvb_state_t* st, int kind, const void* k1, const void* k2) {
-    for (lvb_slot_t* s = st->slots; s; s = s->next)
-        if (s->kind == kind && s->k1 == k1 && s->k2 == k2) return s;
-    return NULL;
-}
-/* zeroed storage of `size` bytes aligned to `align` (power of two) */
-static void* slot_block(mcs_vm_t* vm, int kind, const void* k1, const void* k2, size_t size, size_t align) {
-    lvb_state_t* st = ST(vm);
-    lvb_slot_t* s = slot_find(st, kind, k1, k2);
-    size_t need = size + align;
-    if (s && s->size < need) { LVB_FREE(s->raw); s->raw = NULL; s->size = 0; }
-    if (!s) {
-        s = (lvb_slot_t*)LVB_MALLOC(sizeof *s);
-        if (!s) { mcs_raise(vm, "OutOfMemoryException", "LVGL array"); return NULL; }
-        memset(s, 0, sizeof *s);
-        s->kind = kind; s->k1 = k1; s->k2 = k2;
-        s->next = st->slots; st->slots = s;
-    }
-    if (!s->raw) {
-        s->raw = LVB_MALLOC(need);
-        if (!s->raw) { mcs_raise(vm, "OutOfMemoryException", "LVGL array"); return NULL; }
-        s->size = need;
-    }
-    memset(s->raw, 0, s->size);
-    s->mem = (void*)(((uintptr_t)s->raw + align - 1u) & ~(uintptr_t)(align - 1u));
-    return s->mem;
-}
+/* slots (slot_block, SL_*) are in mcs_lvgl.c: line points and button maps use them too */
 static int is_seq(mcs_value_t v) { int k = mcs_obj_kind(v); return k == MCS_O_ARRAY || k == MCS_O_LIST; }
 #if MCS_LV_VER >= 80300
 static int val_same(mcs_value_t a, mcs_value_t b) {
@@ -67,7 +38,10 @@ static int cb_call_ret(lvb_state_t* st, int fn_idx, int argc, mcs_value_t* argv,
     st->event_depth++;
     mcs_result_t r = mcs_call_value(vm, f, argc, argv, res);
     st->event_depth--;
-    if (r != MCS_OK) { if (!mcs_running(vm)) mcs_fail(vm, r, "%s", mcs_last_error(vm)); return 0; }
+    if (r != MCS_OK) {   /* as cb_call: do not report an error mcs_call_value already reported */
+        if (!mcs_running(vm) && r != MCS_ERR_RUNTIME && r != MCS_ERR_ABORTED) mcs_fail(vm, r, "%s", mcs_last_error(vm));
+        return 0;
+    }
     return 1;
 }
 /* int[] / lv_coord_t[] -> storage of at least `min_count` entries; `grid_end`: add LV_GRID_TEMPLATE_LAST */
@@ -88,13 +62,19 @@ static mcs_value_t chart_ext(mcs_vm_t* vm, mcs_value_t* argv, int kind) {
     lv_obj_t* obj = (lv_obj_t*)lvb_arg_ptr(vm, argv[0], LVB_C_lv_obj_t, 0);
     lv_chart_series_t* ser = (lv_chart_series_t*)lvb_arg_ptr(vm, argv[1], LVB_C_lv_chart_series_t, 0);
     if (!obj || !ser || mcs_has_exception(vm)) return mcs_null();
-    if (kind == SL_CHART_X && lv_chart_get_type(obj) != LV_CHART_TYPE_SCATTER) {   /* LVGL only owns x arrays of scatter charts */
+    MCS_LVGL_LOCK();
+    int scatter = lv_chart_get_type(obj) == LV_CHART_TYPE_SCATTER;
+    uint32_t points = (uint32_t)lv_chart_get_point_count(obj);
+    MCS_LVGL_UNLOCK();
+    if (kind == SL_CHART_X && !scatter) {   /* LVGL only owns x arrays of scatter charts */
         mcs_raise(vm, "InvalidOperationException", "lv_chart_set_ext_x_array needs LV_CHART_TYPE_SCATTER");
         return mcs_null();
     }
-    lvb_coord_t* m = coord_array(vm, kind, obj, ser, argv[2], (uint32_t)lv_chart_get_point_count(obj), 0);
+    lvb_coord_t* m = coord_array(vm, kind, obj, ser, argv[2], points, 0);
     if (!m) return mcs_null();
+    MCS_LVGL_LOCK();
     if (kind == SL_CHART_X) lv_chart_set_ext_x_array(obj, ser, m); else lv_chart_set_ext_y_array(obj, ser, m);
+    MCS_LVGL_UNLOCK();
     return mcs_null();
 }
 static mcs_value_t lvo_lv_chart_set_ext_x_array(mcs_vm_t* vm, mcs_value_t self, int argc, mcs_value_t* argv) { (void)self; (void)argc; return chart_ext(vm, argv, SL_CHART_X); }
@@ -110,7 +90,9 @@ static mcs_value_t lvo_lv_obj_set_grid_dsc_array(mcs_vm_t* vm, mcs_value_t self,
     lvb_coord_t* col = coord_array(vm, SL_GRID_COL, obj, NULL, argv[1], 0, 1);
     lvb_coord_t* row = col ? coord_array(vm, SL_GRID_ROW, obj, NULL, argv[2], 0, 1) : NULL;
     if (!col || !row) return mcs_null();
+    MCS_LVGL_LOCK();
     lv_obj_set_grid_dsc_array(obj, col, row);
+    MCS_LVGL_UNLOCK();
     return mcs_null();
 }
 static mcs_value_t style_grid(mcs_vm_t* vm, mcs_value_t* argv, int col) {
@@ -118,7 +100,9 @@ static mcs_value_t style_grid(mcs_vm_t* vm, mcs_value_t* argv, int col) {
     if (!st) return mcs_null();
     lvb_coord_t* m = coord_array(vm, col ? SL_STYLE_COL : SL_STYLE_ROW, st, NULL, argv[1], 0, 1);
     if (!m) return mcs_null();
+    MCS_LVGL_LOCK();
     if (col) lv_style_set_grid_column_dsc_array(st, m); else lv_style_set_grid_row_dsc_array(st, m);
+    MCS_LVGL_UNLOCK();
     return mcs_null();
 }
 static mcs_value_t lvo_lv_style_set_grid_column_dsc_array(mcs_vm_t* vm, mcs_value_t self, int argc, mcs_value_t* argv) { (void)self; (void)argc; return style_grid(vm, argv, 1); }
@@ -129,7 +113,9 @@ static mcs_value_t ostyle_grid(mcs_vm_t* vm, mcs_value_t* argv, int col) {
     if (!obj || mcs_has_exception(vm)) return mcs_null();
     lvb_coord_t* m = coord_array(vm, col ? SL_OSTYLE_COL : SL_OSTYLE_ROW, obj, (const void*)(uintptr_t)sel, argv[1], 0, 1);
     if (!m) return mcs_null();
+    MCS_LVGL_LOCK();
     if (col) lv_obj_set_style_grid_column_dsc_array(obj, m, sel); else lv_obj_set_style_grid_row_dsc_array(obj, m, sel);
+    MCS_LVGL_UNLOCK();
     return mcs_null();
 }
 static mcs_value_t lvo_lv_obj_set_style_grid_column_dsc_array(mcs_vm_t* vm, mcs_value_t self, int argc, mcs_value_t* argv) { (void)self; (void)argc; return ostyle_grid(vm, argv, 1); }
@@ -149,7 +135,9 @@ static mcs_value_t lvo_lv_calendar_set_highlighted_dates(mcs_vm_t* vm, mcs_value
     if (!d) return mcs_null();
     for (mcs_int_t i = 0; i < n; i++) lvb_arg_struct(vm, mcs_index(argv[1], (uint32_t)i), LVB_C_lv_calendar_date_t, &d[i], sizeof d[i]);
     if (mcs_has_exception(vm)) return mcs_null();
+    MCS_LVGL_LOCK();
     lv_calendar_set_highlighted_dates(obj, d, (uint32_t)n);
+    MCS_LVGL_UNLOCK();
     return mcs_null();
 }
 #endif
@@ -177,6 +165,7 @@ static mcs_value_t lvo_lv_canvas_set_buffer(mcs_vm_t* vm, mcs_value_t self, int 
         for (uint32_t i = 0; i < n && i < sz; i++) b[i] = (uint8_t)mcs_to_int(vm, mcs_index(argv[1], i));
     }
     if (mcs_has_exception(vm)) return mcs_null();
+    MCS_LVGL_LOCK();
     lv_canvas_set_buffer(obj, b, (lvb_coord_t)w, (lvb_coord_t)h, (
 #if LVGL_VERSION_MAJOR >= 9
         lv_color_format_t
@@ -184,6 +173,7 @@ static mcs_value_t lvo_lv_canvas_set_buffer(mcs_vm_t* vm, mcs_value_t self, int 
         lv_img_cf_t
 #endif
         )cf);
+    MCS_LVGL_UNLOCK();
     return mcs_null();
 }
 #endif
@@ -307,7 +297,7 @@ static mcs_value_t lvo_lv_obj_remove_event_dsc(mcs_vm_t* vm, mcs_value_t self, i
 /* ---- animations: get_value_cb(anim) -> int, deleted_cb(anim), custom_exec_cb(anim, value) */
 static int32_t anim_getval_tramp(lv_anim_t* a) {
     lvb_cb_t* c = (lvb_cb_t*)a->user_data;
-    if (!c || c->magic != LVB_MAGIC || c->getval < 0) return 0;
+    if (!c || c->magic != LVB_MAGIC || c->getval < 0 || lvb_foreign(c->st)) return 0;
     mcs_vm_t* vm = c->st->vm;
     mcs_value_t w = new_wrapper(vm, a, LVB_C_lv_anim_t), res;
     mcs_push_root(vm, w);
@@ -319,7 +309,7 @@ static int32_t anim_getval_tramp(lv_anim_t* a) {
 #if MCS_LV_VER >= 80300
 static void anim_deleted_tramp(lv_anim_t* a) {
     lvb_cb_t* c = (lvb_cb_t*)a->user_data;
-    if (!c || c->magic != LVB_MAGIC || c->deleted < 0) return;
+    if (!c || c->magic != LVB_MAGIC || c->deleted < 0 || lvb_foreign(c->st)) return;
     mcs_value_t w = new_wrapper(c->st->vm, a, LVB_C_lv_anim_t);
     mcs_push_root(c->st->vm, w);
     cb_call(c->st, c->deleted, 1, &w);
@@ -398,7 +388,7 @@ static void* observer_user_data(lv_observer_t* o) {
 }
 static void observer_tramp(lv_observer_t* o, lv_subject_t* s) {
     lvb_cb_t* c = (lvb_cb_t*)observer_user_data(o);
-    if (!c || c->magic != LVB_MAGIC || c->kind != CB_OBSERVER) return;
+    if (!c || c->magic != LVB_MAGIC || c->kind != CB_OBSERVER || lvb_foreign(c->st)) return;
     mcs_vm_t* vm = c->st->vm;
     if (c->st->closing || mcs_has_exception(vm)) return;
     mcs_value_t args[2] = { new_wrapper(vm, o, LVB_C_lv_observer_t), new_wrapper(vm, s, LVB_C_lv_subject_t) };
@@ -505,12 +495,20 @@ static mcs_value_t lvo_lv_subject_set_pointer(mcs_vm_t* vm, mcs_value_t self, in
 static mcs_value_t lvo_lv_subject_get_pointer(mcs_vm_t* vm, mcs_value_t self, int argc, mcs_value_t* argv) {
     (void)self; (void)argc;
     lv_subject_t* subj = (lv_subject_t*)lvb_arg_ptr(vm, argv[0], LVB_C_lv_subject_t, 0);
-    return subj ? subj_ptr_ret(vm, subj, lv_subject_get_pointer(subj)) : mcs_null();
+    if (!subj) return mcs_null();
+    MCS_LVGL_LOCK();
+    const void* cur = lv_subject_get_pointer(subj);
+    MCS_LVGL_UNLOCK();
+    return subj_ptr_ret(vm, subj, cur);
 }
 static mcs_value_t lvo_lv_subject_get_previous_pointer(mcs_vm_t* vm, mcs_value_t self, int argc, mcs_value_t* argv) {
     (void)self; (void)argc;
     lv_subject_t* subj = (lv_subject_t*)lvb_arg_ptr(vm, argv[0], LVB_C_lv_subject_t, 0);
-    return subj ? subj_ptr_ret(vm, subj, lv_subject_get_previous_pointer(subj)) : mcs_null();
+    if (!subj) return mcs_null();
+    MCS_LVGL_LOCK();
+    const void* prev = lv_subject_get_previous_pointer(subj);
+    MCS_LVGL_UNLOCK();
+    return subj_ptr_ret(vm, subj, prev);
 }
 #endif
 
@@ -518,7 +516,7 @@ static mcs_value_t lvo_lv_subject_get_previous_pointer(mcs_vm_t* vm, mcs_value_t
 #if MCS_LV_VER >= 80300 && LVGL_VERSION_MAJOR < 9 && defined(LV_USE_MSG) && LV_USE_MSG
 static void msg_tramp(void* s, lv_msg_t* m) {
     lvb_cb_t* c = (lvb_cb_t*)lv_msg_get_user_data(m);
-    if (!c || c->magic != LVB_MAGIC || c->kind != CB_MSG) return;
+    if (!c || c->magic != LVB_MAGIC || c->kind != CB_MSG || lvb_foreign(c->st)) return;
     mcs_vm_t* vm = c->st->vm;
     if (c->st->closing || mcs_has_exception(vm)) return;
     (void)s;
@@ -588,7 +586,7 @@ static lvb_cb_t* g_log_cb;
 static int g_log_busy;
 static void log_deliver(int level, const char* buf) {
     lvb_cb_t* c = g_log_cb;
-    if (!c || g_log_busy || c->magic != LVB_MAGIC || c->st->closing) return;
+    if (!c || g_log_busy || c->magic != LVB_MAGIC || c->st->closing || lvb_foreign(c->st)) return;
     mcs_vm_t* vm = c->st->vm;
     if (mcs_has_exception(vm)) return;
     g_log_busy = 1;
@@ -615,12 +613,14 @@ static mcs_value_t lvo_lv_log_register_print_cb(mcs_vm_t* vm, mcs_value_t self, 
     check_callable(vm, argv[0], 1);
     if (mcs_has_exception(vm)) return mcs_null();
     if (g_log_cb) { cb_zombify(g_log_cb->st, g_log_cb); g_log_cb = NULL; }
-    if (mcs_is_null(argv[0])) { lv_log_register_print_cb(NULL); REAP(st); return mcs_null(); }
+    if (mcs_is_null(argv[0])) { MCS_LVGL_LOCK(); lv_log_register_print_cb(NULL); MCS_LVGL_UNLOCK(); REAP(st); return mcs_null(); }
     lvb_cb_t* c = cb_new(st, CB_LOG, NULL);
     if (!c) return mcs_null();
     c->fn = keep(st, argv[0]);
     g_log_cb = c;
+    MCS_LVGL_LOCK();
     lv_log_register_print_cb(log_tramp);
+    MCS_LVGL_UNLOCK();
     return mcs_null();
 }
 #endif
@@ -636,8 +636,7 @@ static void lvb_more_close_late(lvb_state_t* st) {
     while (st->slots) {
         lvb_slot_t* s = st->slots;
         st->slots = s->next;
-        if (s->raw) LVB_FREE(s->raw);
-        LVB_FREE(s);
+        slot_free(s);
     }
 }
 

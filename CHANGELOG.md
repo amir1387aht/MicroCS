@@ -2,6 +2,198 @@
 
 All notable changes. Versions follow `MCS_VERSION_*` in `include/mcs.h`.
 
+## Unreleased — LVGL on its own task, LVGL fixes, nRF54LM20A
+
+### CI fixes
+
+* Arduino-ESP32 4.0 (ESP-IDF 6): the deep-sleep GPIO wake API is `gpio_wakeup_disable_on_hp_periph_powerdown_sleep()`
+  (`gpio_deep_sleep_wakeup_disable()` is gone), `SOC_I2S_NUM` and the `i2s_port_t` enum were removed (ports are ints;
+  `i2s_new_channel()` rejects a port the chip lacks). The ESP-IDF 5 names stay in use there.
+* Compiler: the tuple-name prescan and the lambda / deconstruction lookaheads stop at `MCS_COMPILE_MAX_DEPTH` (each `(` scanned to
+  its `)`, which made `((((...))))` quadratic - the NuttX deep-nesting check timed out), and tuple types count against the nesting
+  bound (the cast lookahead recursed once per parenthesis, unbounded).
+* `config/mcs_user_config.h` lists `MCS_ENABLE_MICROPHONE` (`make config-check`).
+* Cortex-M `m0-runtime` leaves out the `servo` driver to fit 256 KB of flash again.
+* Zephyr 4.5 mapped partitions have no `CONFIG_FLASH_LOAD_OFFSET` / `CONFIG_FLASH_LOAD_SIZE`: CI and
+  `tools/build_nrf54_firmware.sh` check the chosen code partition with `tools/check_code_partition.py`.
+* ESP-IDF 6 also renamed `esp_deep_sleep_enable_gpio_wakeup()` to `esp_sleep_enable_gpio_wakeup_on_hp_periph_powerdown()`
+  (deep-sleep pin wake on the ESP32-C3 / C6 / H2 family).
+* Unix host: the shell's console lock helpers are only built with the shell (the `mcu` profile with threads failed `-Werror`).
+* Zephyr native_sim: the stdin/stdout console option was renamed in Zephyr 4.2 (`NATIVE_UART_0_ON_STDINOUT` ->
+  `UART_NATIVE_PTY_0_ON_STDINOUT`); the example's CMakeLists.txt adds `native-stdinout.conf` or `native-stdinout-legacy.conf`
+  for the Zephyr in use, so the same example builds on 4.1 and 4.5.
+* XIAO nRF54LM20A V2 MCUboot: the nPM1300 node (and its charger, regulators, LEDs) is disabled along with its I2C bus, so MCUboot
+  no longer builds the PMIC drivers against a disabled bus.
+
+### Zephyr: nRF54LM20A (nRF54LM20 DK)
+
+* New board files for `nrf54lm20dk/nrf54lm20a/cpuapp` and `.../nrf54lm20b/cpuapp`
+  (`ports/zephyr/example/boards/nrf54lm20dk_*`): console on UART20 (J-Link VCOM), UART30, I2C21, SPI00, three ADC channels
+  (AIN4, AIN6, VDD; 0..3.6 V), PWM on LED1 and P3.04, WDT31, a 256 KB C# heap, the M33F FPU, and an RRAM layout with the
+  firmware in the first 1024 KB (link-time limit), 996 KB of LittleFS / TinyFS / YAFFS2 and 16 KB of BLE settings behind it (the board
+  files leave 36 KB).
+  I2S through the TDM block (`nrf54lm20dk-tdm.overlay`), USB console on USBHS with the new device stack (`overlay-usbd.conf`).
+* `ports/zephyr/west-nrf54.yml`: a Zephyr 4.4.2 workspace, now 4.5.0 (the board files arrived in 4.2; `west.yml` stays on 4.1). CI builds the
+  nRF54LM20 DK in eight configurations and runs the `native_sim` smoke test on 4.4.2 as well.
+* Port: `FIXED_PARTITION_*` -> `PARTITION_*` on Zephyr 4.4 (mapped partitions, no deprecation warnings); bus 0 falls back to the
+  nRF54L instance names (`i2c20`..`i2c30`, `spi00`..`spi30`) and I2S to `tdm`; pins past a port's `ngpios` are refused (nRF54L ports
+  have 10/32/11/13 pins); `Hal.CpuHz` is the devicetree CPU clock (it reported the 1 MHz GRTC on nRF54L, the 32768 Hz RTC on
+  nRF52/53); I2C falls back to the next lower speed when Fast-mode Plus is refused; TinyFS / YAFFS2 erase with `flash_area_flatten`
+  (RRAM has no erase operation); pin names `"LED0"`..`"LED3"` / `"SW0"`..`"SW3"` from the board aliases.
+* Power on Nordic SoCs: `Power.LightSleep` (System ON idle, timer / GPIO edge wake) and, with `CONFIG_POWEROFF`, `Power.DeepSleep`
+  (System OFF, GPIO level wake, GRTC timer wake on nRF54L) next to `Power.Shutdown`. Ports without GPIOTE (nRF54L P2) are refused.
+* Native stack guard on Zephyr (`CONFIG_THREAD_STACK_INFO`, implied): deeply nested C# fails with "code is nested too deeply"
+  instead of an MPU stack-guard fault; `MCS_ZEPHYR_STACK_RESERVE` (3 KB).
+
+### PDM microphones, Seeed XIAO nRF54LM20A, Zephyr 4.5
+
+* New C# class `Microphone` (HAL API v7, `Hal.Has("Microphone")`): `Open(mic, rate[, channels[, gainDb]])`, `Read(mic, samples[, ms])`
+  (signed 16-bit, interleaved stereo), `ReadBytes`, `Level` (RMS without DC offset), `Close`, `Count`. Board tables add
+  `mic_open` / `mic_read` / `mic_close` / `mic_count`; v6 tables compile unchanged. The simulator's microphone plays a 1 kHz tone
+  (`tests/t37_microphone.cs`); `Hal.ApiVersion` is 7.
+* Zephyr backend on the DMIC API (`CONFIG_AUDIO_DMIC`, `overlay-microphone.conf`): alias `mcs-mic0` / `dmic0` / `dmic20` / node
+  `pdm20`. nRF54LM20 DK: an external microphone with `nrf54lm20dk-pdm.overlay` (CLK P1.23, DIN P1.24).
+* Seeed Studio XIAO nRF54LM20A board files (`xiao_nrf54lm20a/nrf54lm20a/cpuapp`): the on-board PDM microphone, IMU bus, XIAO
+  D-pin buses, RGB LED, button, and the DK's RRAM layout. Studio templates *PDM microphone level meter* and *Record a WAV from the PDM
+  microphone*.
+* `ports/zephyr/west-nrf54.yml` moves to Zephyr v4.5.0 (the XIAO arrived there). `CONFIG_BT_FIXED_PASSKEY` was removed in 4.5:
+  `overlay-ble.conf` no longer sets it - add `overlay-ble-passkey.conf` (4.3+) or `overlay-ble-fixed-passkey.conf` (4.1 / 4.2) for
+  `Ble.Passkey`.
+
+### Seeed Studio XIAO nRF54LM20A release firmware and Web Flasher (V1 and V2)
+
+* Releases get firmware for both hardware versions of the XIAO nRF54LM20A, built by
+  `tools/build_nrf54_firmware.sh --target xiao_nrf54lm20a | xiao_nrf54lm20a_v2` (C# threads, BLE with bonds that survive a reset,
+  power modes, the PDM microphone; `release-xiao_nrf54lm20a.conf`):
+  * **V1** (SAMD11 CMSIS-DAP debugger on board): `microcs-<v>-xiao_nrf54lm20a.bin` / `.hex` - MicroCS from 0x0 without a bootloader.
+  * **V2** (the nRF54LM20A on the XIAO nRF54LM20B board, native USB, no debugger): `microcs-<v>-xiao_nrf54lm20a_v2.bin` (signed
+    update), `-full.bin` and `.hex` (MCUboot + MicroCS). MCUboot 96 KB with serial recovery on USB CDC ACM (USER + RESET, the
+    retained boot mode, or an empty slot), MicroCS 928 KB at 0x18000, console on USB (`xiao_nrf54lm20a-v2-hw.overlay`,
+    `xiao_nrf54lm20a-v2.overlay`, `mcuboot/xiao_nrf54lm20a-v2.*`). Seeed's factory bootloader only starts Seeed-signed images, so the
+    first install replaces it over SWD.
+  Both keep the file system and BLE bonds at 0x100000 / 0x1F9000. `tools/check_nrf54_image.py` checks raw images (`--raw`: vector
+  table, 1 MB firmware area, nothing in the file system or UICR), the V2 layout (`--layout`) and writes the `-full.bin` (`--full`); it
+  needs no `intelhex` any more. The release workflow builds the three nRF54 targets as a matrix; CI builds both XIAO releases.
+* Web Flasher: a new **SWD** method (`tools/flasher/swd.js`) - CMSIS-DAP v2 over WebUSB, SWD (JTAG-to-SWD and the ADIv5.2 dormant
+  wake-up), and nRF54L programming: CTRL-AP ID and FICR part code checks, halt, RRAM writes through the RRAM controller (as Zephyr's
+  `openocd_nrf54l.cfg`), only below the file system, full readback, reset. A protected chip (APPROTECT) is unlocked with CTRL-AP
+  ERASEALL only after its own confirmation. XIAO V1 installs through its on-board debugger; XIAO V2 once through any CMSIS-DAP probe on
+  the SWD pads, then over USB with MCUboot - the flasher asks MicroCS for `Hal.Bootloader()` and finds the bootloader's new USB port
+  again (`navigator.serial.getPorts()`), or asks to connect once more. Boards can have a second image per method (`swd.variant`,
+  catalog field `variant`; `tools/sync_flasher_releases.py`).
+* New `Hal.Bootloader()` (`Hal.Has("Bootloader")`, HAL v7 `bootloader`): restart into the firmware's bootloader. Zephyr: Zephyr's
+  boot-mode retention (`CONFIG_RETENTION_BOOT_MODE`) for MCUboot's `CONFIG_BOOT_SERIAL_BOOT_MODE`; `tests/t38_bootloader.cs`.
+* Tests: `tests/flasher/swd.test.mjs` with a simulated CMSIS-DAP probe + nRF54LM20A (`tests/flasher/swd-fixture.mjs`: RRAM line
+  buffering, TAR wrap at 1 KB, APPROTECT, ERASEALL, dormant SWD), USB-bootloader cases in `tests/flasher/nrf.test.mjs`, the SWD install
+  in the browser test, and `tests/zephyr/test_nrf54_release.py` (in `make docs-check`: V1/V2 layouts vs. the flasher, the image
+  checker and the build script; MCUboot USB settings; the release matrix).
+
+### nRF54LM20 DK release firmware, Web Flasher, BLE on Zephyr 4.4+
+
+* Releases get `microcs-<version>-nrf54lm20dk.hex` (MCUboot + MicroCS: C# threads, BLE with bonds that survive a reset, power modes)
+  and `microcs-<version>-nrf54lm20dk.bin` (the signed MicroCS image), built by `tools/build_nrf54_firmware.sh` (sysbuild, single-slot
+  MCUboot with serial recovery on the J-Link VCOM, ED25519 with MCUboot's public development key) and checked by
+  `tools/check_nrf54_image.py` (hash, signature TLV, version, MCUboot / slot 0 ranges). Layout: MCUboot 62 KB at 0x0, MicroCS 960 KB at
+  0x10000, files and the new 16 KB BLE settings partition where plain builds keep them (LittleFS 1012 KB -> 996 KB).
+* Web Flasher: Nordic nRF54 -> nRF54LM20 DK installs releases through MCUboot serial recovery (`tools/flasher/nrf.js`, MCUmgr SMP over
+  Web Serial): it restarts a running MicroCS into the bootloader (`Hal.Reset()` in MCUboot's 500 ms window) or waits for BUTTON 0 + RESET,
+  refuses a bootloader whose slot 0 is not the MicroCS one, retries lost answers from the offset MCUboot asks for, and succeeds only
+  when MCUboot's image list reports slot 0 valid with the image's hash. The first install is the `.hex`, once.
+* BLE backend on Zephyr 4.2 - 4.4: `bt_hci_cmd_alloc()` (4.4 removed `bt_hci_cmd_create()`, which broke `Ble.Rssi` builds),
+  `bt_gatt_ccc_managed_user_data`, `interval_us`, and `CONFIG_BT_APP_PASSKEY` (`overlay-ble-passkey.conf`) for `Ble.Passkey` - offered only
+  while a key is set, so the pairing method keeps following the IO capability. Zephyr 4.1 builds are unchanged.
+* `ports/zephyr/west-nrf54.yml` adds `tf-psa-crypto` (Mbed TLS 4.x in Zephyr 4.4: BLE pairing did not build without it), `mcuboot` and
+  `zcbor`. CI builds the release image on every push and both passkey variants.
+
+### LVGL application task (builds on #83)
+
+* The GUI application runs on its own task by default when threads and `MCS_LVGL_AUTO_HANDLER` are on (`MCS_LVGL_ASYNC`,
+  `CONFIG_MICROCS_LVGL_ASYNC` for ESP-IDF and Zephyr). The task gets `MCS_APP_THREAD_HEAP` / `MCS_APP_THREAD_STACK` (twice the
+  thread heap, the thread stack + 4 KB; smaller blocks are used when those do not fit).
+* `runbg` (Studio's Run) replaces a running application; `runstop` waits until it has ended; `project <jobs.cfg>` runs the project's jobs
+  on the application task. Studio: Run / F5 restarts a running GUI without Stop, a *Run selection* that uses LVGL runs on the application
+  task (the shell VM has no LVGL), project mode works with it.
+* A busy script on the application task blocked for a whole RTOS tick after every 5 ms poll (10 ms at 100 Hz: a third of its speed);
+  it now rests one tick every 50 ms. The idle loop no longer re-enters its poll from callbacks.
+* The task never runs `lv_timer_handler()`, HAL events or jobs in the middle of one of its LVGL callbacks (an event handler's loop or a
+  `Thread.Sleep` inside a callback): LVGL is not reentrant and jobs used to create widgets during a redraw.
+* After an application ends its cleaned-up screen is drawn (nobody runs `lv_timer_handler()` then: the last frame used to stay).
+* The host display (`mcs --lvgl` with threads) advances LVGL time by real time, not 5 ms per poll.
+
+### NuttX port
+
+* Flat / protected builds keep one copy of `mcs`' globals for every run and free nothing when a run
+  ends. `mcs` now resets them at start: a Ctrl-C used to stay set, so every later script aborted at
+  once; after `mcs --shell`, `Console.ReadLine` read through the freed shell VM; `--lvgl` and OLED
+  options stuck.
+* Every exit path frees the VM, scheduler, HAL and threads: a missing file, an unmountable `--fs`
+  or a failed read leaked the whole VM heap until reboot; the HAL was never detached, so the next run
+  got the previous run's queued events and encoder list.
+* The thread registry is adopted afresh in each run (by task id): threads still running when a run
+  ended are killed by NuttX, possibly holding the console, filesystem, heap or registry mutex - the
+  next run hung on its first `Console.WriteLine` or `Thread.Start`. Only one `mcs` runs at a time.
+* The parser, code generator and constant folding check the NuttX stack bounds at every nesting
+  level, and source nested deeper than `MCS_COMPILE_MAX_DEPTH` (512; operator / member chains 1024) is
+  a compile error on every platform. A deeply nested script or a long `a + b + ...` chain overflowed
+  the task stack - silently on boards without a stack guard (`tests/t26_robustness.cs` crashed with
+  the default 16 KB).
+* Busy scripts (the `mcs` task and C# threads) block for a tick every 50 ms (`MCS_MAIN_REST_MS`,
+  `MCS_THREAD_REST_MS`): under SCHED_FIFO they starved every lower-priority task until they ended.
+* Thread semaphores use `SEM_PRIO_NONE` with `CONFIG_PRIORITY_INHERITANCE` (they are signalling
+  semaphores). Protected / kernel builds use a pthread mutex instead of `enter_critical_section()`
+  and `sched_getcpu()` instead of `up_cpu_index()` (kernel-only there).
+* The default File root `/` (NSH's working directory) produced `//file` paths.
+* Thread stack default 12288 on NuttX (the thread compiles its script); new Kconfig
+  `INTERPRETERS_MICROCS_THREAD_STACKSIZE` / `_THREAD_HEAP`.
+* `--lvgl` (the host test display) is not part of the NuttX app, which did not link with
+  `MCS_ENABLE_LVGL=1`.
+* Tests: `tests/test_deep_nesting.sh` (`make test`); `make nuttx-test` also checks repeated runs
+  (after a missing file, a compile error and `--shell`), the `/` root and the nesting limit.
+
+### ESP32 / LittleFS (Studio delete with a running LVGL app)
+
+* File commands (`ls`, `rm`, `mv`, `put`, `get`, `cat`, `mkdir`, `df`) no longer need the VM. When Run's `newapp` could not re-create
+  it (out of memory - LVGL holds internal RAM on an ESP32) every file command answered `VM unavailable`.
+* ESP-IDF's LittleFS refuses to delete or rename a file that has an open descriptor (`EBUSY`, reported as *I/O error*): it is now
+  *file is open (busy)*, and `rm` / `mv` / `put` first collect the shell VM's garbage - a stopped script's `FileStream`s stay open in the
+  kept VM - and retry. An upload over such a file reported *already exists*.
+* The ESP32 USB-Serial-JTAG console dropped output after one 50 ms stall, also the shell's `OK` / `ERR` replies: Studio timed out and
+  reported deletes and uploads as failed while a GUI application printed (worker lines are hex-framed, twice their size). It now waits
+  up to 1 s while a host is attached (`MCS_ESP32_USB_WRITE_STALL_MS`).
+* Two tasks running `lv_timer_handler()` (the scripts' and `esp_lvgl_port`'s) are detected and reported; a script's
+  `lv_timer_handler()` is the binding's locked, non-reentrant service (it recursed into LVGL from a click handler).
+* Firmware GUI tasks (`esp_lvgl_port`) still deliver events to the idle runtime VM; the guard refuses them only while a script runs
+  and for application-task VMs.
+* With `MCS_LVGL_AUTO_HANDLER=1` and no application task the runtime loop serviced LVGL only while a script slept: a GUI script that
+  returned froze the screen, its buttons and timers. The runtime loop and `Console.ReadLine` now keep LVGL running.
+
+### Files
+
+* `rm`, `mv` and `put` first make LVGL's image cache close the files it holds (on the owner task; a few ms). Deleting an image a GUI shows
+  failed on the RAM file system (*access denied*), and a re-uploaded image kept showing the old pixels.
+* Closing a VM drops the image cache before its file system goes. The LVGL drive of an application task is served from the shared, locked
+  file system instead of the task's own copy, so the firmware's images keep working between applications; `mcs_runtime_stop` detaches it.
+
+### LVGL binding
+
+* Every generated wrapper now takes `MCS_LVGL_LOCK()` (only some hand-written ones did): with an RTOS GUI task, ordinary calls such as
+  `lv_label_set_text` raced the renderer. The remaining hand-written LVGL calls (lines, button / keyboard maps, charts, grids, calendar,
+  canvas, timers, animations, log callback) are locked too. The lock must be recursive (documented).
+* C# callbacks that LVGL runs on a task that does not own the VM are refused and reported once instead of executing the script on two tasks
+  at once (`MCS_LVGL_THREAD_GUARD`, threads only; new `mcs_os_thread_id()`).
+* Line points, button-matrix and keyboard maps and control maps reuse one block per object instead of a new block per call (a chart or
+  line updated from a timer exhausted the LVGL heap); storage that grows is freed only after LVGL switched to the new block; the arrays and
+  buffers of an object (also chart, grid, calendar, canvas) are freed when it is deleted, not at VM close.
+* Style image sources (`lv_obj_set_style_bg_image_src`, `..._arc_image_src`, `..._bitmap_mask_src`, `lv_style_set_*`) and image-button
+  parts are paths with the drive letter and are copied: LVGL keeps the pointer, and the C# string could be collected (garbage on screen)
+  and lacked `M:`.
+* Closing a VM takes its styles off objects that outlive it (the screen that was active): LVGL drew them from freed memory.
+* A timer LVGL freed after its repeat count is disposed for every `lv_timer_*` call, not just `lv_timer_delete` (it was a use after free).
+  The callback receives the wrapper `lv_timer_create` returned (no allocation per tick).
+* An exception in a callback serviced during `Thread.Sleep` ends the sleep; it used to stay pending and silence every later callback until
+  the sleep was over. A callback error outside a running script is reported once, not twice.
+* Observer / `lv_msg` records of a deleted object are freed with it.
+
 ## 2.0.0 — Web flasher, LVGL and NuttX
 
 * Add a browser-based firmware flasher for supported ESP32, STM32 and Raspberry Pi boards, with release integrity checks and a Studio-matched interface.

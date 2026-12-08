@@ -21,14 +21,43 @@
 #include "mcs_ble.h"
 #ifdef __NuttX__
 #include <nuttx/config.h>
+#include <signal.h>
+#include <unistd.h>
+#include <errno.h>
 #if MCS_ENABLE_HAL && defined(CONFIG_INTERPRETERS_MICROCS_GPIO)
 #include "../nuttx/mcs_port_nuttx.h"
 #endif
 #endif
-#if MCS_ENABLE_LVGL
+/* `--lvgl`: the in-memory test display of mcs_lvgl_host.c, a host tool. The NuttX app does
+ * not build that file (a NuttX firmware sets up its own display), so it has no --lvgl. */
+#if MCS_ENABLE_LVGL && !defined(__NuttX__)
+#define MCS_HOST_LVGL 1
+#else
+#define MCS_HOST_LVGL 0
+#endif
+#if MCS_HOST_LVGL
 #include "mcs_lvgl.h"
 int mcs_lvgl_host_init(mcs_vm_t* vm, int w, int h);   /* mcs_lvgl_host.c */
+void mcs_lvgl_host_poll(mcs_vm_t* vm);
 static int g_lvgl_w, g_lvgl_h;
+#if MCS_ENABLE_THREADS
+static void gui_worker_setup(mcs_vm_t* vm, void* ud) {
+    (void)ud;
+    mcs_lvgl_host_init(vm, g_lvgl_w, g_lvgl_h);
+}
+static void gui_worker_poll(mcs_vm_t* vm, void* ud) {
+    (void)ud;
+    if (mcs_lvgl_in_callback(vm)) return;   /* LVGL is mid-event: no handler, events or jobs */
+    mcs_lvgl_host_poll(vm);
+#if MCS_ENABLE_HAL
+    if (!mcs_has_exception(vm)) mcs_hal_poll(vm);
+#endif
+#if MCS_ENABLE_SCHED
+    mcs_sched_t* sched = (mcs_sched_t*)mcs_get_ext(vm, MCS_EXT_SCHED);
+    if (sched && !mcs_has_exception(vm)) mcs_sched_poll(sched);
+#endif
+}
+#endif
 #endif
 #include <stdio.h>
 #include <stdlib.h>
@@ -55,8 +84,25 @@ static bool g_shell;
 
 static void on_sigint(int sig) { (void)sig; g_interrupted = 1; if (g_vm) mcs_request_abort(g_vm); }
 
+/* NuttX runs `mcs` SCHED_FIFO at its NSH priority without time slicing: a busy script
+ * starved every lower-priority task (low-priority work queue, network stack, other apps)
+ * until it ended. Block for a tick now and then, as the RTOS thread VMs do. */
+#ifndef MCS_MAIN_REST_MS
+#if defined(__NuttX__)
+#define MCS_MAIN_REST_MS 50
+#else
+#define MCS_MAIN_REST_MS 0
+#endif
+#endif
+static uint32_t ticks(void* ud);
+static void delay(void* ud, uint32_t ms);
 static int hook(mcs_vm_t* vm, void* ud) {
     (void)ud;
+#if MCS_MAIN_REST_MS > 0
+    static uint32_t rest_at;
+    uint32_t now = ticks(NULL);
+    if ((uint32_t)(now - rest_at) >= MCS_MAIN_REST_MS) { rest_at = now; delay(NULL, 1); }
+#endif
 #if MCS_ENABLE_SHELL
     if (g_shell && mcs_shell_poll_break(vm)) return 1;
 #else
@@ -225,7 +271,7 @@ static void usage(void) {
         "  --heap N     heap limit in bytes (emulate a small MCU)\n"
         "  --stack N    value stack slots\n"
         "  --stats      print memory statistics at exit\n"
-#if MCS_ENABLE_LVGL
+#if MCS_HOST_LVGL
         "  --lvgl[=WxH] LVGL on an in-memory display (default 320x240) with a simulated pointer\n"
 #endif
         "  --xip        run .mcsb images in place (no code copy, see mcs_exec_image_xip)\n"
@@ -260,7 +306,7 @@ static void print_features(void) {
 #if MCS_ENABLE_U8G2
     printf(" u8g2");
 #endif
-#if MCS_ENABLE_LVGL
+#if MCS_HOST_LVGL
     printf(" lvgl");
 #endif
     putchar('\n');
@@ -343,9 +389,56 @@ static void locked_write(void* ud, const char* s, size_t n) {
     out_write(ud, s, n);
     mcs_threads_console_unlock();
 }
+#if MCS_ENABLE_SHELL
+/* the shell's binary transfers (no shell, e.g. the mcu profile: unused) */
+static void binary_lock(void* ud) { (void)ud; mcs_threads_console_lock(); }
+static void binary_unlock(void* ud) { (void)ud; mcs_threads_console_unlock(); }
+#endif
 #endif
 
+#if defined(__NuttX__) && !defined(CONFIG_BUILD_KERNEL)
+/* NuttX flat / protected builds: one copy of this program's globals for every run, set up
+ * once at power-up, and nothing freed when the task ends (NuttX docs: "Linux Processes vs
+ * NuttX Tasks"). Two `mcs` at once would share the VM, filesystem and scheduler. */
+static pid_t g_owner_pid;
+static bool instance_claim(void) {
+    pid_t me = getpid(), owner = g_owner_pid;
+    if (owner && owner != me && (kill(owner, 0) == 0 || errno != ESRCH)) {
+        fprintf(stderr, "mcs: already running (task %d) - this NuttX build runs one mcs at a time\n", (int)owner);
+        return false;
+    }
+    g_owner_pid = me;            /* a previous mcs that was killed left its claim behind */
+    return true;
+}
+static void instance_release(void) { if (g_owner_pid == getpid()) g_owner_pid = 0; }
+#else
+static bool instance_claim(void) { return true; }
+static void instance_release(void) { }
+#endif
+/* not "mcs_main": NuttX builds every app with -Dmain=<progname>_main, i.e. main -> mcs_main */
+static int mcs_run_main(int argc, char** argv);
 int main(int argc, char** argv) {
+    if (!instance_claim()) return 1;
+    int rc = mcs_run_main(argc, argv);
+    instance_release();
+    return rc;
+}
+
+static int mcs_run_main(int argc, char** argv) {
+    /* Reset every global this program relies on: on NuttX (flat build) the values of the
+     * previous run are still there. A Ctrl-C used to stay set (every later script aborted
+     * at once), `--shell` left Console.ReadLine reading through the freed shell VM,
+     * `--lvgl` and the OLED options stuck. */
+    g_interrupted = 0; g_vm = NULL;
+#if MCS_ENABLE_SHELL
+    g_shell = false; g_sh = NULL;
+#endif
+#if MCS_HOST_LVGL
+    g_lvgl_w = g_lvgl_h = 0;
+#endif
+#if MCS_ENABLE_HAL
+    memset(&g_oled, 0, sizeof g_oled); g_oled_shown = (uint32_t)-1; g_hal_active = false;
+#endif
     const char *compile = NULL, *compile_h = NULL, *out = NULL, *disasm = NULL, *code = NULL, *file = NULL, *name = "mcs_app";
     bool strip = false, stats = false, xip = false, no_opt = false;
     char* xip_data = NULL;
@@ -371,7 +464,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(a, "-s")) strip = true;
         else if (!strcmp(a, "-O0")) no_opt = true;
         else if (!strcmp(a, "--stats")) stats = true;
-#if MCS_ENABLE_LVGL
+#if MCS_HOST_LVGL
         else if (!strncmp(a, "--lvgl", 6) && (a[6] == 0 || a[6] == '=')) { g_lvgl_w = 320; g_lvgl_h = 240; if (a[6] == '=') sscanf(a + 7, "%dx%d", &g_lvgl_w, &g_lvgl_h); }
 #endif
         else if (!strcmp(a, "--xip")) xip = true;
@@ -420,6 +513,10 @@ int main(int argc, char** argv) {
 #endif
     mcs_vm_t* vm = mcs_new(&cfg);
     if (!vm) { fprintf(stderr, "mcs: cannot create VM\n"); return 1; }
+    /* every exit from here on goes through `done`: on NuttX nothing is freed for us */
+    int rc = 0;
+    bool sched_on = false;
+    (void)sched_on;                         /* without the scheduler */
     g_vm = vm;
     signal(SIGINT, on_sigint);
     mcs_set_limits(vm, &limits);
@@ -430,7 +527,7 @@ int main(int argc, char** argv) {
         int e;
         if (ramfs) { mcs_ramfs_init(&g_ramfs, ramfs, NULL, NULL); e = mcs_vfs_mount(&g_vfs, "/", &mcs_ramfs_ops, &g_ramfs, ro ? MCS_VFS_RDONLY : 0); }
         else if ((e = mcs_posixfs_init(&g_posixfs, fs_dir)) == 0) e = mcs_vfs_mount(&g_vfs, "/", &mcs_posixfs_ops, &g_posixfs, ro ? MCS_VFS_RDONLY : 0);
-        if (e) { fprintf(stderr, "mcs: cannot mount '%s': %s\n", ramfs ? "ramfs" : fs_dir, mcs_vfs_strerror(e)); return 1; }
+        if (e) { fprintf(stderr, "mcs: cannot mount '%s': %s\n", ramfs ? "ramfs" : fs_dir, mcs_vfs_strerror(e)); rc = 1; goto done; }
         vfs = &g_vfs;
         mcs_fs_open_lib(vm, vfs);
     }
@@ -451,7 +548,12 @@ int main(int argc, char** argv) {
         g_sim_poll = g_hal.poll_event; g_hal.poll_event = ble_sim_poll;
 #endif
         if (oled) { g_oled.on_frame = oled_show; mcs_hal_sim_attach_oled(&g_sim, &g_oled); }
-        mcs_hal_open_lib(vm, &g_hal); g_hal_active = true;
+        mcs_hal_open_lib_ex(vm, &g_hal,
+#if MCS_ENABLE_THREADS && MCS_HOST_LVGL
+            shell && g_lvgl_w > 0 ? MCS_HAL_NO_EVENTS :
+#endif
+            0);
+        g_hal_active = true;
     }
 #if defined(__NuttX__) && defined(CONFIG_INTERPRETERS_MICROCS_GPIO)
     else { mcs_nuttx_hal_init(&g_hal); mcs_hal_open_lib(vm, &g_hal); g_hal_active = true; }
@@ -468,17 +570,23 @@ int main(int argc, char** argv) {
 #endif
 #if MCS_ENABLE_SCHED
 #if MCS_ENABLE_FS
-    mcs_sched_init(&g_sched, vm, vfs, ticks, NULL);
+    sched_on = mcs_sched_init(&g_sched, vm, vfs, ticks, NULL) == 0;
 #else
-    mcs_sched_init(&g_sched, vm, NULL, ticks, NULL);
+    sched_on = mcs_sched_init(&g_sched, vm, NULL, ticks, NULL) == 0;
 #endif
     mcs_sched_open_lib(vm, &g_sched);
 #else
     (void)run_for;
 #endif
 
-#if MCS_ENABLE_LVGL
-    if (g_lvgl_w > 0 && mcs_lvgl_host_init(vm, g_lvgl_w, g_lvgl_h) != 0) { fprintf(stderr, "mcs: LVGL init failed\n"); return 1; }
+#if MCS_HOST_LVGL
+    if (g_lvgl_w > 0 && mcs_lvgl_host_init(
+#if MCS_ENABLE_THREADS && MCS_ENABLE_SHELL
+            shell ? NULL : vm,
+#else
+            vm,
+#endif
+            g_lvgl_w, g_lvgl_h) != 0) { fprintf(stderr, "mcs: LVGL init failed\n"); rc = 1; goto done; }
 #endif
 #if MCS_ENABLE_THREADS
     {
@@ -495,20 +603,16 @@ int main(int argc, char** argv) {
     }
 #endif
 
-    int rc = 0;
     if (compile || compile_h) {
         const char* in = compile ? compile : compile_h;
         char* src = read_file(in, NULL);
-        if (!src) return 1;
+        if (!src) { rc = 1; goto done; }
         uint8_t* img; size_t n;
         mcs_result_t r = mcs_compile_image_ex(vm, in, src, (strip ? MCS_IMAGE_STRIP : 0u) | (no_opt ? MCS_IMAGE_NO_OPT : 0u), &img, &n);
         free(src);
         /* compile errors were already reported through the error hook */
         if (r != MCS_OK) { if (r != MCS_ERR_COMPILE) fprintf(stderr, "%s\n", mcs_last_error(vm));
-#if MCS_ENABLE_LVGL
-            if (g_lvgl_w > 0) mcs_lvgl_close_lib(vm);
-#endif
-            mcs_free(vm); return 2; }
+            rc = 2; goto done; }
         if (compile_h) rc = write_header(out, name, img, n);
         else {
             char def[512];
@@ -522,7 +626,7 @@ int main(int argc, char** argv) {
     } else if (disasm) {
         size_t dn = 0;
         char* src = read_file(disasm, &dn);
-        if (!src) return 1;
+        if (!src) { rc = 1; goto done; }
         if (dn >= 4 && !memcmp(src, "MCSB", 4)) {
 #if MCS_ENABLE_DISASM && MCS_ENABLE_BYTECODE_LOAD
             rc = result_code(mcs_disassemble_image(vm, (const uint8_t*)src, dn));
@@ -537,7 +641,7 @@ int main(int argc, char** argv) {
     } else if (file) {
         size_t n;
         char* data = read_file(file, &n);
-        if (!data) return 1;
+        if (!data) { rc = 1; goto done; }
         if (ends_with(file, ".mcsb") || (n >= 4 && !memcmp(data, "MCSB", 4))) {
             if (xip) { rc = result_code(mcs_exec_image_xip(vm, (const uint8_t*)data, n)); xip_data = data; data = NULL; }
             else rc = result_code(mcs_exec_image(vm, (const uint8_t*)data, n));
@@ -553,6 +657,14 @@ int main(int argc, char** argv) {
         mcs_shell_init(&sh, vm, vfs, &g_sched, stdio_transport());
 #else
         mcs_shell_init(&sh, vm, vfs, NULL, stdio_transport());
+#endif
+#if MCS_ENABLE_THREADS
+        sh.binary_lock = binary_lock;
+        sh.binary_unlock = binary_unlock;
+        sh.binary_write = out_write;
+#if MCS_HOST_LVGL
+        if (g_lvgl_w > 0) { sh.async_setup = gui_worker_setup; sh.async_poll = gui_worker_poll; }
+#endif
 #endif
 #if MCS_SHELL_REPL_MAX > 0
         sh.repl = repl_mode;
@@ -571,13 +683,12 @@ int main(int argc, char** argv) {
         repl(vm);
     }
 #if MCS_ENABLE_SCHED
-    if (!shell && !compile && !compile_h && !disasm && mcs_sched_active(&g_sched))
+    if (!shell && !compile && !compile_h && !disasm && !rc && sched_on && mcs_sched_active(&g_sched))
         mcs_sched_run(&g_sched, delay, NULL, &g_interrupted, 50, run_for);
-    mcs_sched_free(&g_sched);
 #endif
 #if MCS_ENABLE_THREADS
     /* threads the script started keep it alive, like jobs (Ctrl-C / --run-for end it) */
-    if (!shell && !compile && !compile_h && !disasm) {
+    if (!shell && !compile && !compile_h && !disasm && !rc) {
         uint32_t t0 = ticks(NULL);
         while (mcs_thread_count() && !g_interrupted && !(run_for && ticks(NULL) - t0 >= run_for)) {
 #if MCS_ENABLE_HAL
@@ -586,7 +697,15 @@ int main(int argc, char** argv) {
             delay(NULL, 5);
         }
     }
-    mcs_threads_shutdown(2000);
+#endif
+done:
+#if MCS_ENABLE_SCHED
+    if (sched_on) mcs_sched_free(&g_sched);   /* stops its job threads too */
+#endif
+#if MCS_ENABLE_THREADS
+    /* NuttX kills threads that are still running when this task returns, wherever they
+     * are - holding the console, filesystem or heap lock of the next run's threads */
+    if (mcs_threads_shutdown(2000)) fprintf(stderr, "mcs: some threads did not stop within 2 s\n");
 #endif
 #if MCS_ENABLE_HAL
     if (oled && g_oled.bytes != g_oled_shown) {        /* the screen as it was left (partial updates, U8x8 text) */
@@ -598,8 +717,17 @@ int main(int argc, char** argv) {
         mcs_mem_stats_t st; mcs_mem_stats(vm, &st);
         fprintf(stderr, "[mem] in use: %zu bytes, peak: %zu bytes, objects: %u, collections: %u\n", st.bytes_in_use, st.peak_bytes, st.objects, st.collections);
     }
-#if MCS_ENABLE_LVGL
+#if MCS_HOST_LVGL
     if (g_lvgl_w > 0) mcs_lvgl_close_lib(vm);
+#endif
+#if MCS_ENABLE_HAL
+    /* stop the board's timers / interrupts, drop queued events and the encoder list: on
+     * NuttX they would reach the next run, which reuses the same global HAL state */
+    if (g_hal_active) { mcs_hal_close_lib(vm); g_hal_active = false; }
+#endif
+    g_vm = NULL;
+#if MCS_ENABLE_SHELL
+    g_sh = NULL; g_shell = false;
 #endif
     mcs_free(vm);
     free(xip_data);   /* --xip: the image buffer must outlive the VM */

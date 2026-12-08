@@ -1,0 +1,35 @@
+/* MicroCS release layout on the nRF54LM20 DK: MCUboot + MicroCS (tools/build_nrf54_firmware.sh).
+ * Applied after boards/nrf54lm20dk_nrf54lm20_common.dtsi; MCUboot itself gets
+ * mcuboot/nrf54lm20dk.overlay with the same addresses.
+ *
+ *   0x000000  boot_partition       62 KB  MCUboot, serial recovery on the console UART
+ *   0x010000  slot0_partition     960 KB  MicroCS (signed image, 2 KB MCUboot header)
+ *   0x100000  storage_partition   996 KB  LittleFS - same place as without MCUboot
+ *   0x1F9000  settings_partition   16 KB  BLE bonds (ZMS)
+ *
+ * Single-slot MCUboot: updates are written over slot 0 by MCUboot's serial recovery (the
+ * Web Flasher, `mcumgr --conntype serial`), never by the running firmware. */
+/delete-node/ &mcs_code_partition;
+
+&cpuapp_rram {
+	partitions {
+		/* 62 KB like the board files, so FPROTECT can cover MCUboot */
+		boot_partition: partition@0 {
+			compatible = "zephyr,mapped-partition";
+			label = "mcuboot";
+			reg = <0x0 DT_SIZE_K(62)>;
+		};
+
+		slot0_partition: partition@10000 {
+			compatible = "zephyr,mapped-partition";
+			label = "image-0";
+			reg = <0x10000 DT_SIZE_K(960)>;
+		};
+	};
+};
+
+/ {
+	chosen {
+		zephyr,code-partition = &slot0_partition;
+	};
+};
