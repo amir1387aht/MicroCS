@@ -2,7 +2,7 @@
 
 All notable changes. Versions follow `MCS_VERSION_*` in `include/mcs.h`.
 
-## Unreleased — LVGL on its own task, LVGL fixes, nRF54LM20A
+## 2.1.0 — LVGL on its own task, LVGL fixes, nRF54LM20A
 
 ### CI fixes
 
