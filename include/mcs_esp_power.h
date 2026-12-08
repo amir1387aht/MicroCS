@@ -5,6 +5,17 @@
 #include "soc/soc_caps.h"
 #include "esp_sleep.h"
 #include "driver/gpio.h"
+#if defined(__has_include)
+#if __has_include("esp_idf_version.h")
+#include "esp_idf_version.h"
+#endif
+#endif
+/* ESP-IDF 6 renamed the deep-sleep (HP peripheral power-down) GPIO wake API. */
+#if defined(ESP_IDF_VERSION_MAJOR) && ESP_IDF_VERSION_MAJOR >= 6
+#define mcs_esp_gpio_deep_wake_disable(p) gpio_wakeup_disable_on_hp_periph_powerdown_sleep(p)
+#else
+#define mcs_esp_gpio_deep_wake_disable(p) gpio_deep_sleep_wakeup_disable(p)
+#endif
 #if SOC_WIFI_SUPPORTED && (defined(ARDUINO) || MCS_ESP32_WIFI)
 #include "esp_wifi.h"
 #endif
@@ -51,7 +62,7 @@ static int mcs_esp_power_enter(void* ctx, int mode, uint32_t ms, int pin, int hi
         if (mode == MCS_POWER_LIGHT) gpio_wakeup_disable((gpio_num_t)p);
 #if SOC_GPIO_SUPPORT_DEEPSLEEP_WAKEUP
         if (mode == MCS_POWER_DEEP && esp_sleep_is_valid_wakeup_gpio((gpio_num_t)p))
-            gpio_deep_sleep_wakeup_disable((gpio_num_t)p);
+            mcs_esp_gpio_deep_wake_disable((gpio_num_t)p);
 #endif
     }
     if (ms) e = esp_sleep_enable_timer_wakeup((uint64_t)ms * 1000u);
@@ -84,7 +95,7 @@ static int mcs_esp_power_enter(void* ctx, int mode, uint32_t ms, int pin, int hi
     }
     if (pin >= 0 && mode == MCS_POWER_LIGHT) gpio_wakeup_disable((gpio_num_t)pin);
 #if SOC_GPIO_SUPPORT_DEEPSLEEP_WAKEUP
-    if (pin >= 0 && mode == MCS_POWER_DEEP) gpio_deep_sleep_wakeup_disable((gpio_num_t)pin);
+    if (pin >= 0 && mode == MCS_POWER_DEEP) mcs_esp_gpio_deep_wake_disable((gpio_num_t)pin);
 #endif
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
     return mcs_esp_power_rc(e);

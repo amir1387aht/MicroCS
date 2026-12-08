@@ -312,6 +312,9 @@
 #ifndef MCS_ENABLE_MCP2515
 #define MCS_ENABLE_MCP2515        MCS_ENABLE_HAL    /* external MCP2515 CAN controller (native CAN is independent) */
 #endif
+#ifndef MCS_ENABLE_MICROPHONE
+#define MCS_ENABLE_MICROPHONE     MCS_ENABLE_HAL    /* C# Microphone (PDM mics, HAL v7) */
+#endif
 #ifndef MCS_ENABLE_SCHED
 #define MCS_ENABLE_SCHED          1    /* job scheduler */
 #endif

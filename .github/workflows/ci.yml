@@ -639,8 +639,9 @@ jobs:
       - name: Image fits mcs_code_partition, files at 0x100000
         if: ${{ (startsWith(matrix.board, 'nrf54') || startsWith(matrix.board, 'xiao_nrf54')) && !matrix.release }}
         run: |
-          grep -q '^CONFIG_USE_DT_CODE_PARTITION=y' build/zephyr/.config
-          grep -q '^CONFIG_FLASH_LOAD_SIZE=0x100000' build/zephyr/.config
+          # zephyr,mapped-partition (Zephyr 4.5) has no CONFIG_FLASH_LOAD_OFFSET / SIZE: the
+          # checker reads the chosen code partition from the devicetree instead
+          python3 microcs/tools/check_code_partition.py build/zephyr 0x0 0x100000
           grep -q 'storage_partition: partition@100000' build/zephyr/zephyr.dts
       - name: Smoke test on native_sim (REPL, Studio protocol, LittleFS, jobs)
         if: ${{ startsWith(matrix.board, 'native') }}

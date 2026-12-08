@@ -74,10 +74,10 @@ if [ "$target" = xiao_nrf54lm20a ]; then
         -DEXTRA_CONF_FILE="$features;$ex/release-xiao_nrf54lm20a.conf"
     app=$build
     common_app_checks "$app"
-    for c in CONFIG_USE_DT_CODE_PARTITION=y CONFIG_FLASH_LOAD_OFFSET=0x0 CONFIG_FLASH_LOAD_SIZE=0x100000 \
-             CONFIG_AUDIO_DMIC=y; do
-        need "$c" "$app/zephyr/.config"
-    done
+    need CONFIG_AUDIO_DMIC=y "$app/zephyr/.config"
+    # linked into mcs_code_partition, 1 MB from 0x0 (Zephyr 4.5 mapped partitions have no
+    # CONFIG_FLASH_LOAD_OFFSET / SIZE: read from the devicetree)
+    python3 "$mcs/tools/check_code_partition.py" "$app/zephyr" 0x0 0x100000
     if grep -q '^CONFIG_BOOTLOADER_MCUBOOT=y' "$app/zephyr/.config"; then
         echo "build_nrf54_firmware: the XIAO V1 image must not expect MCUboot" >&2; exit 1
     fi
@@ -121,10 +121,11 @@ for f in "$app/zephyr/zephyr.signed.bin" "$app/zephyr/zephyr.signed.hex" "$boot/
     [ -f "$f" ] || { echo "build_nrf54_firmware: missing $f" >&2; exit 1; }
 done
 common_app_checks "$app"
-for c in CONFIG_BOOTLOADER_MCUBOOT=y CONFIG_MCUBOOT_BOOTLOADER_MODE_SINGLE_APP=y \
-         CONFIG_FLASH_LOAD_OFFSET=$load CONFIG_FLASH_LOAD_SIZE=$size CONFIG_ROM_START_OFFSET=0x800; do
+for c in CONFIG_BOOTLOADER_MCUBOOT=y CONFIG_MCUBOOT_BOOTLOADER_MODE_SINGLE_APP=y CONFIG_ROM_START_OFFSET=0x800; do
     need "$c" "$app/zephyr/.config"
 done
+# linked into slot 0 (load / size above; from the devicetree with Zephyr 4.5 mapped partitions)
+python3 "$mcs/tools/check_code_partition.py" "$app/zephyr" "$load" "$size"
 for c in CONFIG_SINGLE_APPLICATION_SLOT=y CONFIG_MCUBOOT_SERIAL=y CONFIG_BOOT_MGMT_ECHO=y \
          CONFIG_BOOT_SERIAL_IMG_GRP_SLOT_INFO=y CONFIG_BOOT_SIGNATURE_TYPE_ED25519=y $bootcfg; do
     need "$c" "$boot/zephyr/.config"

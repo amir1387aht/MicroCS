@@ -44,6 +44,25 @@
 	status = "disabled";
 };
 
+/* ...and the PMIC with it: a disabled bus does not disable the nodes on it, and Zephyr would
+ * still build the nPM1300 MFD / regulator drivers for them, against an I2C device that does not
+ * exist (mfd_npm13xx.c: DEVICE_DT_GET(DT_BUS(...)) fails to compile). */
+&pmic {
+	status = "disabled";
+
+	charger {
+		status = "disabled";
+	};
+
+	regulators {
+		status = "disabled";
+	};
+
+	leds {
+		status = "disabled";
+	};
+};
+
 / {
 	chosen {
 		zephyr,code-partition = &boot_partition;

@@ -4,6 +4,21 @@ All notable changes. Versions follow `MCS_VERSION_*` in `include/mcs.h`.
 
 ## Unreleased — LVGL on its own task, LVGL fixes, nRF54LM20A
 
+### CI fixes
+
+* Arduino-ESP32 4.0 (ESP-IDF 6): the deep-sleep GPIO wake API is `gpio_wakeup_disable_on_hp_periph_powerdown_sleep()`
+  (`gpio_deep_sleep_wakeup_disable()` is gone), `SOC_I2S_NUM` and the `i2s_port_t` enum were removed (ports are ints;
+  `i2s_new_channel()` rejects a port the chip lacks). The ESP-IDF 5 names stay in use there.
+* Compiler: the tuple-name prescan and the lambda / deconstruction lookaheads stop at `MCS_COMPILE_MAX_DEPTH` (each `(` scanned to
+  its `)`, which made `((((...))))` quadratic - the NuttX deep-nesting check timed out), and tuple types count against the nesting
+  bound (the cast lookahead recursed once per parenthesis, unbounded).
+* `config/mcs_user_config.h` lists `MCS_ENABLE_MICROPHONE` (`make config-check`).
+* Cortex-M `m0-runtime` leaves out the `servo` driver to fit 256 KB of flash again.
+* Zephyr 4.5 mapped partitions have no `CONFIG_FLASH_LOAD_OFFSET` / `CONFIG_FLASH_LOAD_SIZE`: CI and
+  `tools/build_nrf54_firmware.sh` check the chosen code partition with `tools/check_code_partition.py`.
+* XIAO nRF54LM20A V2 MCUboot: the nPM1300 node (and its charger, regulators, LEDs) is disabled along with its I2C bus, so MCUboot
+  no longer builds the PMIC drivers against a disabled bus.
+
 ### Zephyr: nRF54LM20A (nRF54LM20 DK)
 
 * New board files for `nrf54lm20dk/nrf54lm20a/cpuapp` and `.../nrf54lm20b/cpuapp`

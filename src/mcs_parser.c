@@ -143,7 +143,21 @@ static const char* qualified_name(parser_t* P, const char* first, uint32_t* len)
 /* ------------------------------------------------------------ types */
 static bool skip_type_args(parser_t* P);
 /* Parse a type. When `spec` is true failures return NULL without error. */
+/* A tuple type nests one parse_type() call per '(': bound it like expressions, or the cast
+ * lookahead in ((((...)))) recurses once per parenthesis. Speculative parses (try_type)
+ * just say "not a type"; the expression parser then reports the nesting error. */
+static typeref_t* parse_type_inner(parser_t* P, bool spec);
 static typeref_t* parse_type(parser_t* P, bool spec) {
+    if (P->depth >= MCS_COMPILE_MAX_DEPTH || mcs_native_stack_low()) {
+        if (spec) return NULL;
+        perr(P, CUR, "code is nested too deeply");
+    }
+    P->depth++;
+    typeref_t* r = parse_type_inner(P, spec);
+    P->depth--;
+    return r;
+}
+static typeref_t* parse_type_inner(parser_t* P, bool spec) {
     token_t* t = CUR;
     typeref_t* ty;
     if (is_prim_kw(t->type) || t->type == TK_IDENT) {
@@ -334,7 +348,9 @@ static void prescan_tuple_members(parser_t* P) {
         for (; j < P->n && ok; j++) {
             token_t* tk = TOK(j);
             int ty = tk->type;
-            if (ty == TK_LPAREN) depth++;
+            /* deeper than the parser accepts: not a tuple type. The bound also keeps this
+             * prescan linear - every '(' scans forward, so ((((...)))) would be quadratic */
+            if (ty == TK_LPAREN) { if (++depth > MCS_COMPILE_MAX_DEPTH) ok = false; }
             else if (ty == TK_RPAREN && depth > 0) depth--;
             else if (ty == TK_LT) angle++;
             else if (ty == TK_GT && angle > 0) angle--;
@@ -376,7 +392,7 @@ static bool paren_is_lambda(parser_t* P) {
     uint32_t i = P->pos; int depth = 0;
     for (; i < P->n; i++) {
         int t = TOK(i)->type;
-        if (t == TK_LPAREN) depth++;
+        if (t == TK_LPAREN) { if (++depth > MCS_COMPILE_MAX_DEPTH) return false; }  /* bounded lookahead */
         else if (t == TK_RPAREN) { if (--depth == 0) break; }
         else if (t == TK_SEMI || t == TK_LBRACE || t == TK_EOF) return false;
     }
@@ -1258,7 +1274,7 @@ static bool paren_is_decon(parser_t* P, uint32_t i) {
     int depth = 0; bool comma = false;
     for (; i < P->n; i++) {
         int t = TOK(i)->type;
-        if (t == TK_LPAREN) depth++;
+        if (t == TK_LPAREN) { if (++depth > MCS_COMPILE_MAX_DEPTH) return false; }  /* bounded lookahead */
         else if (t == TK_RPAREN) { if (--depth == 0) break; }
         else if (t == TK_COMMA && depth == 1) comma = true;
         else if (t == TK_SEMI || t == TK_LBRACE || t == TK_EOF || t == TK_ASSIGN || t == TK_ARROW) return false;

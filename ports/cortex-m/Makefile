@@ -31,7 +31,9 @@ M0_SLIM := -DMCS_ROM_GLOBALS_MAX=0 -DMCS_VM_COMPACT=1 -DMCS_ENABLE_POOL_REGIONS=
 RUNTIME := -DMCS_ENABLE_COMPILER=0 -DMCS_ENABLE_DISASM=0 -DMCS_ENABLE_SHELL=0 -DMCS_ENABLE_SCHED=0
 TARGETS := m0-runtime m0-lowram m4-full m33-full m33-shell
 # Runtime-only M0 also uses heap-backed native arguments to stay within flash.
-m0-runtime_F := $(M0)  $(RUNTIME) $(M0_SLIM) -DMCS_NATIVE_ARENA=0 -DMCS_ENABLE_HAL_DMA=0 -DCM_HEAP_SIZE=102400 -DCM_RAMFS_SIZE=2048
+# It also leaves out the "servo" driver (C# Servo): the reference board drives no
+# servos, and the LVGL/VM-cleanup work pushed this image past its 256 KB budget.
+m0-runtime_F := $(M0)  $(RUNTIME) $(M0_SLIM) -DMCS_NATIVE_ARENA=0 -DMCS_ENABLE_HAL_DMA=0 -DMCS_ENABLE_SERVO=0 -DCM_HEAP_SIZE=102400 -DCM_RAMFS_SIZE=2048
 m0-runtime_M := FLASH_SIZE=256K RAM_SIZE=128K
 # m0-lowram: the lowram profile on a 64 KB-RAM part, 40 KB pool (VM heap + RAM filesystem)
 m0-lowram_F  := $(M0)  $(M0_SLIM) -DMCS_PROFILE=MCS_PROFILE_LOWRAM -DCM_HEAP_SIZE=40960 -DCM_RAMFS_SIZE=1024 -DCM_STACK_SLOTS=192 -DCM_FRAMES=32
