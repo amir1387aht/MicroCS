@@ -72,6 +72,8 @@ void lv_image_cache_drop(const void * src);
 #define LVB_TIMER_UD(t) ((t)->user_data)
 #define LVB_COLOR_TO_INT(c) ((mcs_int_t)(lv_color_to32(c) & 0xFFFFFFu))
 #define LVB_ANIM_DELETE(v, cb) lv_anim_del(v, cb)
+/* in every 8.x library, but lvgl.h only reaches its header (lv_img_cache.h) from 8.1 on */
+void lv_img_cache_invalidate_src(const void * src);
 #define LVB_IMAGE_CACHE_DROP() lv_img_cache_invalidate_src(NULL)
 #endif
 

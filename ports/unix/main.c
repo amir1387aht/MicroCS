@@ -412,15 +412,16 @@ static void instance_release(void) { if (g_owner_pid == getpid()) g_owner_pid = 
 static bool instance_claim(void) { return true; }
 static void instance_release(void) { }
 #endif
-static int mcs_main(int argc, char** argv);
+/* not "mcs_main": NuttX builds every app with -Dmain=<progname>_main, i.e. main -> mcs_main */
+static int mcs_run_main(int argc, char** argv);
 int main(int argc, char** argv) {
     if (!instance_claim()) return 1;
-    int rc = mcs_main(argc, argv);
+    int rc = mcs_run_main(argc, argv);
     instance_release();
     return rc;
 }
 
-static int mcs_main(int argc, char** argv) {
+static int mcs_run_main(int argc, char** argv) {
     /* Reset every global this program relies on: on NuttX (flat build) the values of the
      * previous run are still there. A Ctrl-C used to stay set (every later script aborted
      * at once), `--shell` left Console.ReadLine reading through the freed shell VM,

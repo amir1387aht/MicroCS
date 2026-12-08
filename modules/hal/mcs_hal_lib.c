@@ -1902,7 +1902,7 @@ void mcs_hal_open_lib_ex(mcs_vm_t* vm, const mcs_hal_t* h, unsigned flags) {
     if (h && h->mic_open && h->mic_read && h->mic_close) mcs_register_module(vm, "Microphone", mic_fns);
 #endif
     if (h && (h->qspi_command != NULL)) mcs_register_module(vm, "QSPI", qspi_fns);
-
+    mcs__can_open(vm);
     if (h && (h->wdt_start != NULL)) mcs_register_module(vm, "Watchdog", wdt_fns);
     if (h && (h->rtc_get != NULL)) mcs_register_module(vm, "RTC", rtc_fns);
     mcs__cfg_open(vm, h);                         /* GpioConfig, SpiConfig ... + Hal.Options */
