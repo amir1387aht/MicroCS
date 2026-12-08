@@ -389,8 +389,11 @@ static void locked_write(void* ud, const char* s, size_t n) {
     out_write(ud, s, n);
     mcs_threads_console_unlock();
 }
+#if MCS_ENABLE_SHELL
+/* the shell's binary transfers (no shell, e.g. the mcu profile: unused) */
 static void binary_lock(void* ud) { (void)ud; mcs_threads_console_lock(); }
 static void binary_unlock(void* ud) { (void)ud; mcs_threads_console_unlock(); }
+#endif
 #endif
 
 #if defined(__NuttX__) && !defined(CONFIG_BUILD_KERNEL)

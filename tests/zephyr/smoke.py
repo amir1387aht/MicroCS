@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Smoke test for the Zephyr port on native_sim: drives the example firmware's
-console (stdin/stdout, CONFIG_NATIVE_UART_0_ON_STDINOUT) like MicroCS Studio
+console (stdin/stdout: ports/zephyr/example/native-stdinout*.conf) like MicroCS Studio
 and tools/mcs_remote.py do - REPL, machine protocol, LittleFS on the flash
 simulator (kept across a restart), jobs and job cancelling.
 

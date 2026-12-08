@@ -16,6 +16,12 @@ All notable changes. Versions follow `MCS_VERSION_*` in `include/mcs.h`.
 * Cortex-M `m0-runtime` leaves out the `servo` driver to fit 256 KB of flash again.
 * Zephyr 4.5 mapped partitions have no `CONFIG_FLASH_LOAD_OFFSET` / `CONFIG_FLASH_LOAD_SIZE`: CI and
   `tools/build_nrf54_firmware.sh` check the chosen code partition with `tools/check_code_partition.py`.
+* ESP-IDF 6 also renamed `esp_deep_sleep_enable_gpio_wakeup()` to `esp_sleep_enable_gpio_wakeup_on_hp_periph_powerdown()`
+  (deep-sleep pin wake on the ESP32-C3 / C6 / H2 family).
+* Unix host: the shell's console lock helpers are only built with the shell (the `mcu` profile with threads failed `-Werror`).
+* Zephyr native_sim: the stdin/stdout console option was renamed in Zephyr 4.2 (`NATIVE_UART_0_ON_STDINOUT` ->
+  `UART_NATIVE_PTY_0_ON_STDINOUT`); the example's CMakeLists.txt adds `native-stdinout.conf` or `native-stdinout-legacy.conf`
+  for the Zephyr in use, so the same example builds on 4.1 and 4.5.
 * XIAO nRF54LM20A V2 MCUboot: the nPM1300 node (and its charger, regulators, LEDs) is disabled along with its I2C bus, so MCUboot
   no longer builds the PMIC drivers against a disabled bus.
 
