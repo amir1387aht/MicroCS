@@ -79,6 +79,15 @@ mcs_transport_t mcs_zephyr_console(void);
 uint32_t mcs_zephyr_ticks(void* ud);
 void mcs_zephyr_delay(void* ud, uint32_t ms);
 
+/* Low-power hooks. Board extensions (IMU, microphone, external flash, your own drivers)
+ * register one; MicroCS calls them before Power.DeepSleep / Power.Shutdown enter System OFF and
+ * before a PMIC hibernate (Pmic.Hibernate), with enter = true and mode = MCS_POWER_DEEP or
+ * MCS_POWER_SHUTDOWN: put the chip in its lowest state. enter = false, in reverse order: the
+ * sleep was refused after the hooks ran - restore. At most MCS_ZEPHYR_SLEEP_HOOKS (6). */
+typedef void (*mcs_zephyr_sleep_hook_t)(bool enter, int mode);
+int mcs_zephyr_on_sleep(mcs_zephyr_sleep_hook_t hook);
+void mcs_zephyr_sleep_hooks(bool enter, int mode);
+
 #if MCS_ENABLE_FS
 #ifndef MCS_ZEPHYR_FS_MOUNT
 #define MCS_ZEPHYR_FS_MOUNT "/lfs"

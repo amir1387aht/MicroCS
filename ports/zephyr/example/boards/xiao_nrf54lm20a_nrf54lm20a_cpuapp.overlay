@@ -91,10 +91,30 @@
 
 &pdm20 {
 	status = "okay";
+	/* 16 finished 10 ms blocks may wait for the script (driver default 4): Microphone keeps
+	 * running through ~150 ms pauses (mcs_port_zephyr.c, MCS_ZEPHYR_MIC_BLOCKS) */
+	queue-size = <16>;
 };
 
 &wdt31 {
 	status = "okay";
+};
+
+/* ---------------------------------------------------------------- RGB LED off at power-up */
+/* The LED is active low. Zephyr's nRF PWM driver idles each pin at the level pinctrl gives it -
+ * low here, so all three colours lit as soon as the firmware started. nordic,invert idles them
+ * high (off) from the driver's init on; the channels' PWM_POLARITY_INVERTED flags above still
+ * set the polarity of every PWM.Set, so duty 1.0 stays full brightness. */
+&pwm20_default {
+	group1 {
+		nordic,invert;
+	};
+};
+
+&pwm20_sleep {
+	group1 {
+		nordic,invert;
+	};
 };
 
 /* ---------------------------------------------------------------- IMU and microphone supply */

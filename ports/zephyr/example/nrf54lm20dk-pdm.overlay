@@ -50,6 +50,8 @@
 	pinctrl-1 = <&pdm20_mcs_sleep>;
 	pinctrl-names = "default", "sleep";
 	clock-source = "PCLK32M";
+	/* room for 16 finished 10 ms blocks (MicroCS Microphone, mcs_port_zephyr.c) */
+	queue-size = <16>;
 };
 
 &i2c21 {

@@ -76,7 +76,10 @@ devicetree node registers neither. The firmware switches the IMU and microphone 
 itself before using them. Files: `/` is the 996 KB of RRAM after the 1024 KB firmware, `/ext` the
 board's 8 MB SPI-NOR flash (16 MB on V2), e.g. `new DriveInfo("/ext")` or
 `File.WriteAllText("/ext/log.txt", ...)`. The C# heap takes the RAM the image leaves free, up to
-400 KB.
+400 KB. Power: `Imu.Sleep()` / `Imu.Wake()` / `Imu.SetPower(accel, gyro)`,
+`Microphone.Close(0)`, `Power.DeepSleep(ms)` (IMU, microphone and flash powered down first),
+`Pmic.Hibernate(ms)` (every rail off, battery only). Taps: `Imu.Tap(Imu.TapSingle | Imu.TapDouble)`
+and `Imu.ReadTap()`; `Power.SetWakePin(Imu.TapPin, true)` wakes a DeepSleep on a tap.
 
 On the nRF54LM20 DK: `new Pin("LED0", GPIO.Output)` (P1.22; `"LED0"`..`"LED3"` and
 `"SW0"`..`"SW3"` come from the board's `led0`.. / `sw0`.. aliases on every Zephyr board).

@@ -2,6 +2,56 @@
 
 All notable changes. Versions follow `MCS_VERSION_*` in `include/mcs.h`.
 
+## 2.1.2 — XIAO nRF54LM20A: low-latency microphone, faster IMU, RGB LED
+
+* Power control, everything to its lowest state:
+  * `Imu.Sleep()` / `Imu.Wake()` / `Imu.SetPower(accel, gyro)` and `Imu.AccelOn` / `Imu.GyroOn`: the IMU's own
+    power-down (settings kept, a few uA), each sensor separately; reading a sensor that is off throws
+    `InvalidOperationException`. `CONFIG_MICROCS_IMU_AUTOSTART` (y) - with n the IMU stays off until first used.
+  * Low-power hooks in the Zephyr port (`mcs_zephyr_on_sleep`): before `Power.DeepSleep` / `Power.Shutdown`
+    enter System OFF the IMU powers down (keeping only the accelerometer + tap engine when taps are on before a
+    DeepSleep), open microphones stop, and the external SPI flash enters deep power-down (`CONFIG_PM_DEVICE=y`
+    on the XIAO). A refused sleep restores everything.
+  * `Pmic.Hibernate(ms)` (nPM1300): every regulator off, the PMIC's timer powers the board up again (a new
+    boot); USB plugged in also wakes it. Battery only - refuses with VBUS present.
+  * XIAO: `CONFIG_NRF_GRTC_START_SYSCOUNTER=y`, so `Power.DeepSleep(ms)` can wake on the timer.
+* IMU taps (LSM6DS3TR-C / LSM6DSL), as in Seeed's XIAO samples: `Imu.Tap(Imu.TapSingle | Imu.TapDouble[, thresholdG
+  [, windowMs]])`, `Imu.ReadTap()`, `Imu.TapDirection`, `Imu.TapPin`. The chip's latched single-tap detector is
+  polled every 20 ms on the system work queue and a double tap is two singles within the window (a double is
+  never also reported as single); taps queue until read. INT1 carries single taps, so
+  `Power.SetWakePin(Imu.TapPin, true)` + `Power.DeepSleep()` wakes the board on a tap.
+* New XIAO templates: `imu_power.cs`, `imu_tap.cs`, `deep_sleep_tap.cs`, `hibernate.cs`.
+* RGB LED off at power-up: Zephyr's nRF PWM driver idles each pin at the level pinctrl gives it - low, so the
+  active-low LED lit all three colours as soon as the firmware started. The XIAO overlay sets `nordic,invert`
+  on the PWM20 pins (idle high = off); and on every Zephyr board MicroCS now starts each `pwms` channel of
+  `/zephyr,user` at 0 % duty.
+
+* Microphone on Zephyr, low latency: audio arrives in 10 ms blocks (was 20 ms; a read returns as soon as a
+  block is captured), sized for one microphone (48 kHz mono = 960 B per block). Zephyr's nRF PDM driver
+  stops for good when it has no free block or its RX queue (devicetree `queue-size`, default 4) is full -
+  with 4 blocks a ~40 ms pause in the script (a Console line, a GC) silenced the microphone and every later
+  `Microphone.Level` was 0. Now there are `queue-size` + 3 blocks (`MCS_ZEPHYR_MIC_BLOCKS`), the XIAO
+  nRF54LM20A and the DK's PDM overlay set `queue-size = <16>` (~150 ms of slack, 18 KB), and a read that
+  waits three blocks on a stream that was flowing restarts it. The 100 ms power-up wait before the first
+  capture is skipped when the rail is already on.
+* IMU (Zephyr): no fixed sleeps. Start-up polls WHO_AM_I until the chip answers (instead of 20 ms) and
+  initializes only the part it names; the default +-4 g / +-500 dps at 104 Hz is set at boot, so the first
+  `Imu` call does not wait. `Imu.Configure` returns at once; the next reading waits for the chip's own
+  data-ready flags (STATUS 0x1E) - one fresh sample for the accelerometer, a few for the gyro - instead of
+  70 ms + 3 periods: ~20-30 ms at 104 Hz, a few ms at 833 Hz. Before, the first reading after a range
+  change used the old sample with the new scale (+-2 g after +-4 g read half the true value).
+* `/ext` (XIAO nRF54LM20A SPI flash): 4 KB LittleFS caches instead of Kconfig's 16-byte reads / programs and
+  64-byte caches (`MCS_ZEPHYR_FS_EXT_CACHE`; `CONFIG_FS_LITTLEFS_FC_HEAP_SIZE=20480` in the board config).
+* Studio: the storage bar follows the selected folder at once (collapsing a folder or opening a file in
+  another one did not refresh it, and a slow `df` for the previous folder could overwrite a newer one), and
+  shows the mount: `Storage · /ext · littlefs`.
+* XIAO templates: `ext_flash_info.cs` times only the flash I/O (its fill / verify loops ran in the
+  interpreter inside the timing); `mic_gain.cs` starts at +20 dB and drops 100 ms of start-up; new
+  `mic_raw.cs` prints the raw sample range in mono and on both stereo channels; new `rgb_led.cs` drives the
+  RGB LED on PWM 0 (red), 1 (blue) and 2 (green).
+* CI: `tools/ci_apt.sh` takes `CI_APT_INSTALL_TIMEOUT` and `CI_APT_CACHE`; the Arm toolchain jobs cache the
+  .deb files (a slow mirror needed ~10 minutes for them and hit the 10-minute install limit).
+
 ## 2.1.1 — Seeed XIAO nRF54LM20A fixes
 
 ### IMU and microphone

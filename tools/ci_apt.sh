@@ -36,5 +36,17 @@ apt_run() {
         -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
         -o Acquire::Retries=2 -o DPkg::Lock::Timeout=60 "$@"
 }
+# A slow mirror can take ~10 minutes for the 110 MB Arm toolchain: CI_APT_INSTALL_TIMEOUT
+# (default 10m) raises the install budget. CI_APT_CACHE names a directory that keeps the
+# downloaded .deb files (restore / save it with actions/cache): with it filled, install
+# downloads nothing.
+install_budget=${CI_APT_INSTALL_TIMEOUT:-10m}
+case "$install_budget" in ''|*[!0-9smh]*) echo "Invalid CI_APT_INSTALL_TIMEOUT: $install_budget" >&2; exit 2;; esac
+cache=${CI_APT_CACHE:-}
+case "$cache" in ''|/*) ;; *) echo "CI_APT_CACHE must be an absolute path: $cache" >&2; exit 2;; esac
+if [ -n "$cache" ]; then mkdir -p "$cache/partial"; fi
 apt_run 5m update -q -o APT::Update::Error-Mode=any
-apt_run 10m install -y -q --no-install-recommends "$@"
+apt_run "$install_budget" ${cache:+-o "Dir::Cache::Archives=$cache/" -o APT::Keep-Downloaded-Packages=true} \
+    install -y -q --no-install-recommends "$@"
+# apt (root) owns what it downloaded: hand it back so actions/cache can save it
+if [ -n "$cache" ]; then sudo -n chown -R "$(id -u):$(id -g)" "$cache"; rm -f "$cache/lock"; fi

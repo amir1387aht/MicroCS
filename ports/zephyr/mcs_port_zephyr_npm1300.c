@@ -17,7 +17,12 @@
 #include <zephyr/drivers/sensor.h>
 #include <zephyr/drivers/sensor/npm13xx_charger.h>
 #include "mcs_driver.h"
+#include "mcs_port_zephyr.h"
 #include <string.h>
+#include <zephyr/kernel.h>
+#if defined(CONFIG_MFD_NPM13XX)
+#include <zephyr/drivers/mfd/npm13xx.h>
+#endif
 
 /* Local native-function glue (include/mcs_hal_internal.h is private to modules/hal/) */
 #define NATIVE(name) static mcs_value_t name(mcs_vm_t* vm, mcs_value_t self, int argc, mcs_value_t* argv)
@@ -124,6 +129,40 @@ NATIVE(charger_error) {
     return mcs_int(err);
 }
 
+/* ------------------------------------------------------------ Pmic.Hibernate */
+/* The nPM1300's hibernate: every regulator off - the nRF54, the IMU, the microphone, the flash
+ * and (XIAO V1) the on-board USB debugger lose power; only the PMIC's own timer runs (~1 uA
+ * from the battery). It powers the board up again after `ms` - a full reset, like a new boot;
+ * plugging USB in (VBUS) or the PMIC's SHPHLD input wake it too. With VBUS present the PMIC
+ * cannot hibernate, so this refuses. Lower than Power.DeepSleep, which keeps the rails on. */
+#if defined(CONFIG_MFD_NPM13XX) && DT_NODE_HAS_STATUS_OKAY(DT_PARENT(MCS_Z_NPM1300_NODE))
+#define MCS_Z_PMIC_HIBERNATE 1
+NATIVE(pmic_hibernate) {
+    if (argc != 1) { mcs_raise(vm, "ArgumentException", "Pmic.Hibernate: expected 1 argument (milliseconds)"); return mcs_null(); }
+    mcs_int_t ms = mcs_to_int(vm, argv[0]); if (mcs_has_exception(vm)) return mcs_null();
+    if (ms < 1) { mcs_raise(vm, "ArgumentOutOfRangeException", "Pmic.Hibernate: milliseconds must be > 0"); return mcs_null(); }
+    const struct device* pmic = DEVICE_DT_GET(DT_PARENT(MCS_Z_NPM1300_NODE));
+    NEED_CHG("Hibernate");
+    if (!device_is_ready(pmic)) { mcs_raise(vm, "NotSupportedException", "Pmic.Hibernate: PMIC not ready"); return mcs_null(); }
+    if (charger_fetch(vm, "Hibernate") < 0) return mcs_null();
+    int32_t vbus;
+    if (charger_get_raw(vm, "Hibernate", SENSOR_CHAN_NPM13XX_CHARGER_VBUS_STATUS, &vbus) < 0) return mcs_null();
+    if (vbus & VBUS_PRESENT_BIT) {
+        mcs_raise(vm, "InvalidOperationException", "Pmic.Hibernate: USB power (VBUS) is connected - the PMIC only hibernates on battery");
+        return mcs_null();
+    }
+    mcs_zephyr_sleep_hooks(true, MCS_POWER_SHUTDOWN);
+    int rc = mfd_npm13xx_hibernate(pmic, (uint32_t)ms);
+    if (rc == 0) k_msleep(1000);                       /* the rails go down within milliseconds */
+    mcs_zephyr_sleep_hooks(false, MCS_POWER_SHUTDOWN); /* still here: refused (or VBUS appeared) */
+    if (rc == -EINVAL) mcs_raise(vm, "ArgumentOutOfRangeException", "Pmic.Hibernate: %d ms is longer than the PMIC timer", (int)ms);
+    else if (rc) mcs_raise(vm, "IOException", "Pmic.Hibernate: failed (%d)", rc);
+    else mcs_raise(vm, "IOException", "Pmic.Hibernate: the PMIC did not hibernate");
+    return mcs_null();
+}
+static const mcs_reg_t pmic_fns[] = { MCS_FN("Hibernate", pmic_hibernate, 1), MCS_REG_END };
+#endif
+
 static const mcs_reg_t charger_fns[] = {
     MCS_GET("Status", charger_status), MCS_GET("IsCharging", charger_is_charging),
     MCS_GET("VBusPresent", charger_vbus_present), MCS_GET("BatteryVoltage", charger_voltage),
@@ -134,6 +173,9 @@ static const mcs_reg_t charger_fns[] = {
 static void charger_driver_open(mcs_vm_t* vm, const mcs_driver_t* drv) {
     (void)drv;
     mcs_register_module(vm, "Charger", charger_fns);
+#ifdef MCS_Z_PMIC_HIBERNATE
+    mcs_register_module(vm, "Pmic", pmic_fns);
+#endif
 }
 static const mcs_driver_t charger_driver = { "charger", "Charger", charger_driver_open, NULL, NULL };
 

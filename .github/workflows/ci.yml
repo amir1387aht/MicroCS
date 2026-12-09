@@ -205,10 +205,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      # the Arm toolchain's .deb files (110 MB): a slow Ubuntu mirror took ~10 minutes for them
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ci-apt
+          key: ci-apt-${{ runner.os }}-${{ runner.arch }}-arm-${{ hashFiles('tools/ci_apt.sh') }}
+          restore-keys: ci-apt-${{ runner.os }}-${{ runner.arch }}-arm-
       - name: Toolchain + emulator
-        timeout-minutes: 20
+        timeout-minutes: 35
         run: |
-          sh tools/ci_apt.sh gcc-arm-none-eabi libnewlib-arm-none-eabi
+          CI_APT_CACHE=$HOME/.cache/ci-apt CI_APT_INSTALL_TIMEOUT=25m sh tools/ci_apt.sh gcc-arm-none-eabi libnewlib-arm-none-eabi
           pip install unicorn
       - name: Cortex-M build and emulator checks
         run: |
@@ -405,10 +411,16 @@ jobs:
           - { board: pico2_w, fs: littlefs, args: "-DMICROCS_BLE=ON -DMICROCS_OS=freertos -DFREERTOS_KERNEL_PATH=$HOME/FreeRTOS-Kernel", name: " Wi-Fi + BLE (FreeRTOS)", tag: "-wifi-ble", freertos: true, wifi: true, ble: true }
     steps:
       - uses: actions/checkout@v4
+      # the Arm toolchain's .deb files (110 MB): a slow Ubuntu mirror took ~10 minutes for them
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ci-apt
+          key: ci-apt-${{ runner.os }}-${{ runner.arch }}-arm-pico-${{ hashFiles('tools/ci_apt.sh') }}
+          restore-keys: ci-apt-${{ runner.os }}-${{ runner.arch }}-arm-pico-
       - name: Toolchain + pico-sdk
-        timeout-minutes: 20
+        timeout-minutes: 35
         run: |
-          sh tools/ci_apt.sh gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib cmake ninja-build
+          CI_APT_CACHE=$HOME/.cache/ci-apt CI_APT_INSTALL_TIMEOUT=25m sh tools/ci_apt.sh gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib cmake ninja-build
           git clone --depth 1 --branch 2.1.1 https://github.com/raspberrypi/pico-sdk.git $HOME/pico-sdk
           git -C $HOME/pico-sdk submodule update --init --depth 1 lib/tinyusb
           if [ "${{ matrix.wifi }}" = true ] || [ "${{ matrix.ble }}" = true ]; then git -C $HOME/pico-sdk submodule update --init --depth 1 lib/cyw43-driver lib/lwip; fi
@@ -719,10 +731,16 @@ jobs:
             build/third_party
           key: stm32-sdk-${{ matrix.family }}-${{ hashFiles('Makefile') }}
           restore-keys: stm32-sdk-${{ matrix.family }}-
+      # the Arm toolchain's .deb files (110 MB): a slow Ubuntu mirror took ~10 minutes for them
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ci-apt
+          key: ci-apt-${{ runner.os }}-${{ runner.arch }}-arm-${{ hashFiles('tools/ci_apt.sh') }}
+          restore-keys: ci-apt-${{ runner.os }}-${{ runner.arch }}-arm-
       - name: Arm GCC
-        timeout-minutes: 20
+        timeout-minutes: 35
         run: |
-          sh tools/ci_apt.sh gcc-arm-none-eabi libnewlib-arm-none-eabi
+          CI_APT_CACHE=$HOME/.cache/ci-apt CI_APT_INSTALL_TIMEOUT=25m sh tools/ci_apt.sh gcc-arm-none-eabi libnewlib-arm-none-eabi
       - name: Compile the port (default, no ws2812/servo, no drivers, auto profile, internal flash + LittleFS / YAFFS2 / TinyFS) in parallel
         run: sh tools/check_ports.sh stm32 ${{ matrix.family }} ${{ matrix.device }} ${{ matrix.cpu }}
 
@@ -755,10 +773,16 @@ jobs:
         with:
           path: ~/renode
           key: renode-1.16.1
+      # the Arm toolchain's .deb files (110 MB): a slow Ubuntu mirror took ~10 minutes for them
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ci-apt
+          key: ci-apt-${{ runner.os }}-${{ runner.arch }}-arm-${{ hashFiles('tools/ci_apt.sh') }}
+          restore-keys: ci-apt-${{ runner.os }}-${{ runner.arch }}-arm-
       - name: Arm GCC
-        timeout-minutes: 20
+        timeout-minutes: 35
         run: |
-          sh tools/ci_apt.sh gcc-arm-none-eabi libnewlib-arm-none-eabi
+          CI_APT_CACHE=$HOME/.cache/ci-apt CI_APT_INSTALL_TIMEOUT=25m sh tools/ci_apt.sh gcc-arm-none-eabi libnewlib-arm-none-eabi
       - name: Build the firmware (.elf / .bin / .hex)
         run: sh tools/build_stm32_firmware.sh ${{ matrix.board }}
       - name: Boot it in Renode and use the REPL

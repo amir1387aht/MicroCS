@@ -21,12 +21,42 @@ requires: Float, Format
 Imu.Configure(accelRangeG, accelRateHz, gyroRangeDps, gyroRateHz): range sweep with one-sample
 readings, the rejected values and each chip's own rate ladder.
 
+[imu_power.cs] IMU on / off at run time
+requires: Float, Format, Stopwatch
+Imu.Sleep(), Imu.Wake() and Imu.SetPower(accel, gyro): power the IMU down and back while the
+script runs, gyro off on its own, and the first reading after waking.
+
+[imu_tap.cs] Single and double taps
+requires: PWM, Format
+The IMU's tap engine: Imu.Tap(Imu.TapSingle | Imu.TapDouble), queued taps with their direction,
+and a blue / green LED flash for each.
+
+[deep_sleep_tap.cs] Deep sleep until tapped
+requires: Power.DeepSleep.Pin
+System OFF with the IMU's tap interrupt as the wake source (or 60 s): gyro off, microphone
+stopped and the SPI flash in deep power-down before the board sleeps.
+
+[hibernate.cs] Hibernate (PMIC, everything off)
+requires: Float, Format
+Pmic.Hibernate: the nPM1300 switches every rail off and powers the board up again after 30 s -
+the lowest current the board can draw. Battery only.
+
 [mic_gain.cs] Sound level meter with gain steps
 requires: Microphone, Math, Float, Format
 A continuous level meter (RMS, dBFS bar, peak) on the on-board PDM microphone, stepping
 Microphone.Open's gain (-20..20 dB) every 3 seconds.
 
+[mic_raw.cs] Raw microphone samples
+requires: Microphone, Format
+Sample range of the on-board PDM microphone in mono and on both stereo channels - what to run
+when the level meter shows 0.
+
+[rgb_led.cs] RGB LED on PWM 0 / 1 / 2
+requires: PWM, Math, Float
+The on-board RGB LED: each channel (red PWM 0, blue PWM 1, green PWM 2), white, a breathing
+fade and an endless colour wheel.
+
 [ext_flash_info.cs] External 8 MB flash at /ext
 requires: Filesystem, Filesystem.Streams, Stopwatch, Format
-DriveInfo on /ext (the PY25Q64 SPI-NOR flash), then a 1 MB file written, read back and verified
-in 4 KB chunks with the throughput.
+DriveInfo on /ext (the PY25Q64 SPI-NOR flash), then a 1 MB file written and read back in 4 KB
+chunks; only the flash I/O is timed.

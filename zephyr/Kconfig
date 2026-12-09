@@ -208,6 +208,16 @@ config MICROCS_IMU
 	  driver, not part of the portable HAL or the fixed capability vocabulary: query
 	  `Drivers.Has("imu")` (`Hal.Has("Imu")` is also true). See ports/zephyr/mcs_port_zephyr_imu.h.
 
+
+config MICROCS_IMU_AUTOSTART
+	bool "Start the IMU at boot"
+	depends on MICROCS_IMU
+	default y
+	help
+	  Set +-4 g / +-500 dps at 104 Hz when the firmware starts, so the first Imu reading does
+	  not wait. With n the IMU stays powered down (a few uA) until a script uses it (Imu.Accel,
+	  Imu.Wake, Imu.Tap ...). Imu.Sleep() / Imu.SetPower() switch it at run time either way.
+
 config MICROCS_RAMFS_SIZE
 	int "RAM filesystem size when there is no persistent filesystem"
 	default 16384

@@ -770,14 +770,25 @@ static int z_i2s_read(void* ctx, int bus, uint8_t* buf, size_t n, uint32_t timeo
 #if DT_NODE_HAS_STATUS(MIC0_NODE, okay) || \
     (DT_NODE_EXISTS(DT_ALIAS(mcs_mic1)) && DT_NODE_HAS_STATUS(DT_ALIAS(mcs_mic1), okay))
 #define MCS_Z_MIC 1
+/* Low latency: a read can only return a block once the DMA has filled it, so the block length
+ * is the latency - 10 ms (160 samples at 16 kHz). Zephyr's nRF PDM driver stops capturing for
+ * good when it has no free block for the next DMA buffer or its RX queue (devicetree
+ * `queue-size`, default 4) is full, so there are queue-size + 3 blocks (2 in DMA, 1 being read):
+ * with `queue-size = <16>` (XIAO nRF54LM20A) a script can fall ~150 ms behind. A stream that
+ * stopped anyway is restarted by the next read. Blocks are sized for one microphone (mono) at
+ * the highest rate: 48 kHz x 10 ms x 2 bytes = 960 B, 19 blocks = 18 KB; stereo still works,
+ * with 5 ms blocks. */
 #ifndef MCS_ZEPHYR_MIC_BLOCK_MS
-#define MCS_ZEPHYR_MIC_BLOCK_MS 20            /* ms of audio per DMA block */
-#endif
-#ifndef MCS_ZEPHYR_MIC_BLOCKS
-#define MCS_ZEPHYR_MIC_BLOCKS 4
+#define MCS_ZEPHYR_MIC_BLOCK_MS 10            /* ms of audio per DMA block (at most) = latency */
 #endif
 #ifndef MCS_ZEPHYR_MIC_MAX_RATE
 #define MCS_ZEPHYR_MIC_MAX_RATE 48000
+#endif
+#ifndef MCS_ZEPHYR_MIC_BLOCK_BYTES
+#define MCS_ZEPHYR_MIC_BLOCK_BYTES (2 * MCS_ZEPHYR_MIC_MAX_RATE * MCS_ZEPHYR_MIC_BLOCK_MS / 1000)  /* mono */
+#endif
+#ifndef MCS_ZEPHYR_MIC_BLOCKS
+#define MCS_ZEPHYR_MIC_BLOCKS (DT_PROP_OR(MIC0_NODE, queue_size, 4) + 3)
 #endif
 #ifndef MCS_ZEPHYR_MIC_CLK_MIN
 #define MCS_ZEPHYR_MIC_CLK_MIN 1000000
@@ -785,8 +796,7 @@ static int z_i2s_read(void* ctx, int bus, uint8_t* buf, size_t n, uint32_t timeo
 #ifndef MCS_ZEPHYR_MIC_CLK_MAX
 #define MCS_ZEPHYR_MIC_CLK_MAX 3200000
 #endif
-/* largest block: stereo at the highest rate, 16-bit */
-#define MIC_BLOCK_MAX (2 * 2 * MCS_ZEPHYR_MIC_MAX_RATE * MCS_ZEPHYR_MIC_BLOCK_MS / 1000)
+#define MIC_BLOCK_MAX MCS_ZEPHYR_MIC_BLOCK_BYTES
 #ifdef CONFIG_DCACHE_LINE_SIZE
 #define MIC_ALIGN MAX(4, CONFIG_DCACHE_LINE_SIZE)
 #else
@@ -801,6 +811,8 @@ K_MEM_SLAB_DEFINE_STATIC(g_mic_slab, MIC_BLOCK_MAX, MCS_ZEPHYR_MIC_BLOCKS, MIC_A
 static struct {
     bool on;
     uint8_t* blk; size_t len, pos;           /* the block being handed out */
+    uint32_t block_ms;                       /* audio per block: a read waiting 3x this is a stall */
+    bool flowing;                            /* a block arrived since (re)start: stall check armed */
 } g_mics[ARRAY_SIZE(g_mic)];
 static const struct device* mic_of(int m) {
     return m >= 0 && m < (int)ARRAY_SIZE(g_mic) && g_mic[m] && device_is_ready(g_mic[m]) ? g_mic[m] : NULL;
@@ -814,6 +826,13 @@ static uint8_t mic_count(void) {          /* a driver that failed to start count
 static void mic_release(int m) {
     if (g_mics[m].blk) { k_mem_slab_free(&g_mic_slab, g_mics[m].blk); g_mics[m].blk = NULL; }
     g_mics[m].len = g_mics[m].pos = 0;
+}
+static int z_mic_close(void* ctx, int m);
+/* System OFF / hibernate: stop open microphones (the PDM clock stops, the microphone sleeps) */
+static void mic_sleep_hook(bool enter, int mode) {
+    (void)mode;
+    if (!enter) return;
+    for (int m = 0; m < (int)ARRAY_SIZE(g_mic); m++) if (g_mics[m].on) (void)z_mic_close(NULL, m);
 }
 static int z_mic_close(void* ctx, int m) {
     (void)ctx;
@@ -837,9 +856,11 @@ static void mic_power_on(void) {
 #if defined(CONFIG_REGULATOR) && DT_NODE_HAS_STATUS_OKAY(DT_ALIAS(mcs_mic_power))
     static bool on;
     const struct device* rail = DEVICE_DT_GET(DT_ALIAS(mcs_mic_power));
-    if (!on && device_is_ready(rail) && regulator_enable(rail) == 0) {
+    if (on || !device_is_ready(rail)) return;
+    bool was_on = regulator_is_enabled(rail);   /* the IMU switches LDO1 on at boot */
+    if (regulator_enable(rail) == 0) {
         on = true;
-        k_msleep(MCS_ZEPHYR_MIC_POWER_MS);
+        if (!was_on) k_msleep(MCS_ZEPHYR_MIC_POWER_MS);   /* only when this switched it on */
     }
 #endif
 }
@@ -851,9 +872,16 @@ static int z_mic_open(void* ctx, int m, const mcs_mic_cfg_t* c) {
         if (g_mics[i].on && i != m) return MCS_HAL_EBUSY;
     if (g_mics[m].on) z_mic_close(ctx, m);
     if (c->sample_rate > MCS_ZEPHYR_MIC_MAX_RATE) return MCS_HAL_EINVAL;
+    uint32_t frame = 2u * c->channels;                       /* bytes per sample frame */
+    uint32_t bytes = frame * c->sample_rate * MCS_ZEPHYR_MIC_BLOCK_MS / 1000u;
+    if (bytes > MIC_BLOCK_MAX) bytes = MIC_BLOCK_MAX;
+    bytes -= bytes % (frame * 2u);                           /* whole frames, 4-byte aligned */
+    if (!bytes) return MCS_HAL_EINVAL;
+    g_mics[m].block_ms = (uint32_t)((uint64_t)bytes * 1000u / (frame * c->sample_rate)) + 1u;
+    g_mics[m].flowing = false;               /* clock + decimation start-up: no stall check yet */
     struct pcm_stream_cfg stream = {
         .pcm_rate = c->sample_rate, .pcm_width = 16,
-        .block_size = (uint16_t)(2u * c->channels * c->sample_rate * MCS_ZEPHYR_MIC_BLOCK_MS / 1000u),
+        .block_size = (uint16_t)bytes,
         .gain_db = c->gain_db, .mem_slab = &g_mic_slab,
     };
     struct dmic_cfg cfg = {
@@ -872,6 +900,18 @@ static int z_mic_open(void* ctx, int m, const mcs_mic_cfg_t* c) {
     g_mics[m].on = true;
     return 0;
 }
+/* The driver stopped (no free block / full queue while the script was busy): hand back what it
+ * queued and start it again. Blocks of the old stream are dropped; capture resumes from now. */
+static void mic_restart(const struct device* d, int m) {
+    mic_release(m);
+    /* STOP takes effect at the end of the current DMA buffer; START is ignored until then */
+    (void)dmic_trigger(d, DMIC_TRIGGER_STOP);
+    k_msleep(g_mics[m].block_ms + 10u);
+    void* b; size_t n;
+    while (dmic_read(d, 0, &b, &n, 0) == 0) k_mem_slab_free(&g_mic_slab, b);
+    (void)dmic_trigger(d, DMIC_TRIGGER_START);
+    g_mics[m].flowing = false;
+}
 static int z_mic_read(void* ctx, int m, uint8_t* buf, size_t n, uint32_t timeout_ms) {
     (void)ctx;
     const struct device* d = mic_of(m);
@@ -879,14 +919,27 @@ static int z_mic_read(void* ctx, int m, uint8_t* buf, size_t n, uint32_t timeout
     if (!g_mics[m].on) return MCS_HAL_ERR;            /* not open */
     size_t done = 0;
     n &= ~(size_t)1;
+    bool restarted = false;
     while (done < n) {
         if (g_mics[m].pos >= g_mics[m].len) {
             mic_release(m);
             void* b; size_t sz;
-            int r = dmic_read(d, 0, &b, &sz, done ? 0 : (int32_t)timeout_ms);
+            /* a running stream delivers a block every block_ms: once blocks flowed, waiting
+             * 3 blocks + 20 ms means the driver stopped (not checked during start-up) */
+            uint32_t stall = 3u * g_mics[m].block_ms + 20u;
+            bool check = g_mics[m].flowing && !restarted;
+            int32_t wait = done ? 0 : (int32_t)(check && timeout_ms > stall ? stall : timeout_ms);
+            int r = dmic_read(d, 0, &b, &sz, wait);
+            if ((r == -EAGAIN || r == -ETIMEDOUT) && !done && check && timeout_ms > (uint32_t)wait) {
+                mic_restart(d, m);
+                restarted = true;
+                timeout_ms -= (uint32_t)wait;
+                r = dmic_read(d, 0, &b, &sz, (int32_t)timeout_ms);
+            }
             if (r == -EAGAIN || r == -ETIMEDOUT || (r && done)) break;   /* nothing (more) yet */
             if (r) return z_rc(r);
             g_mics[m].blk = b; g_mics[m].len = sz; g_mics[m].pos = 0;
+            g_mics[m].flowing = true;
         }
         size_t k = MIN(n - done, g_mics[m].len - g_mics[m].pos);
         memcpy(buf + done, g_mics[m].blk + g_mics[m].pos, k);
@@ -1219,7 +1272,18 @@ int mcs_zephyr_fs_mount(mcs_zephyr_fs_t* fs) {
 }
 
 #if defined(CONFIG_FILE_SYSTEM_LITTLEFS) && MCS_Z_PARTITION_EXISTS(ext_storage_partition)
-FS_LITTLEFS_DECLARE_DEFAULT_CONFIG(g_lfs_ext_cfg);
+/* An SPI-NOR chip pays a command + address + wait for every access: with LittleFS's Kconfig
+ * defaults (16-byte reads / programs, 64-byte caches) a 1 MB file took tens of thousands of
+ * transfers. 4 KB caches read and program in 4 KB bursts (the driver splits programs into
+ * 256-byte pages). Each open file on it takes one cache from the LittleFS file-cache heap:
+ * CONFIG_FS_LITTLEFS_FC_HEAP_SIZE must hold FS_LITTLEFS_NUM_FILES of them. */
+#ifndef MCS_ZEPHYR_FS_EXT_CACHE
+#define MCS_ZEPHYR_FS_EXT_CACHE 4096
+#endif
+#ifndef MCS_ZEPHYR_FS_EXT_LOOKAHEAD
+#define MCS_ZEPHYR_FS_EXT_LOOKAHEAD 64        /* bitmap of 512 blocks: a whole 16 MB chip in 64 KB blocks */
+#endif
+FS_LITTLEFS_DECLARE_CUSTOM_CONFIG(g_lfs_ext_cfg, 4, 16, 16, MCS_ZEPHYR_FS_EXT_CACHE, MCS_ZEPHYR_FS_EXT_LOOKAHEAD);
 static struct fs_mount_t g_lfs_ext_mnt = {
     .type = FS_LITTLEFS,
     .fs_data = &g_lfs_ext_cfg,
@@ -1277,6 +1341,35 @@ mcs_transport_t mcs_zephyr_console(void) {
     mcs_transport_t t = { con_read, con_write, NULL };
     return t;
 }
+
+/* ------------------------------------------------------------------ low-power hooks */
+#ifndef MCS_ZEPHYR_SLEEP_HOOKS
+#define MCS_ZEPHYR_SLEEP_HOOKS 6
+#endif
+static mcs_zephyr_sleep_hook_t g_sleep_hooks[MCS_ZEPHYR_SLEEP_HOOKS];
+int mcs_zephyr_on_sleep(mcs_zephyr_sleep_hook_t hook) {
+    for (int i = 0; i < MCS_ZEPHYR_SLEEP_HOOKS; i++)
+        if (!g_sleep_hooks[i] || g_sleep_hooks[i] == hook) { g_sleep_hooks[i] = hook; return 0; }
+    return -ENOMEM;
+}
+void mcs_zephyr_sleep_hooks(bool enter, int mode) {
+    if (enter) { for (int i = 0; i < MCS_ZEPHYR_SLEEP_HOOKS; i++) if (g_sleep_hooks[i]) g_sleep_hooks[i](true, mode); }
+    else { for (int i = MCS_ZEPHYR_SLEEP_HOOKS - 1; i >= 0; i--) if (g_sleep_hooks[i]) g_sleep_hooks[i](false, mode); }
+}
+/* The external SPI-NOR flash ("/ext"): deep power-down (~1 uA instead of the standby current)
+ * before System OFF, through the driver's PM action (has-dpd in the devicetree, CONFIG_PM_DEVICE).
+ * Files are already on the chip: LittleFS writes are synchronous and every C# file is closed
+ * by then. After a wake (a reset) the driver leaves deep power-down at init. */
+#if defined(CONFIG_PM_DEVICE) && DT_NODE_EXISTS(DT_NODELABEL(ext_storage_partition)) && \
+    DT_NODE_HAS_STATUS_OKAY(DT_GPARENT(DT_NODELABEL(ext_storage_partition)))
+#include <zephyr/pm/device.h>
+#define MCS_Z_EXT_FLASH_PM 1
+static void ext_flash_sleep_hook(bool enter, int mode) {
+    (void)mode;
+    const struct device* d = DEVICE_DT_GET(DT_GPARENT(DT_NODELABEL(ext_storage_partition)));
+    if (device_is_ready(d)) (void)pm_device_action_run(d, enter ? PM_DEVICE_ACTION_SUSPEND : PM_DEVICE_ACTION_RESUME);
+}
+#endif
 
 /* ------------------------------------------------------------------ power
  * Nordic SoCs (nRF52/53/54L):
@@ -1341,12 +1434,16 @@ static int nrf_light_sleep(uint32_t ms, int pin, int high) {
 static int nrf_system_off(uint32_t ms, int pin, int high) {
     const struct device* d = pin >= 0 ? port_of(pin) : NULL;
     gpio_pin_t n = (gpio_pin_t)(pin & 31);
+    int mode = ms || pin >= 0 ? MCS_POWER_DEEP : MCS_POWER_SHUTDOWN;
+    /* chips on the board to their lowest state first (IMU, microphone, external flash); a tap
+     * wake source releases its latched INT1 here, before the level check below */
+    mcs_zephyr_sleep_hooks(true, mode);
     /* an input already at the wake level would wake (reset) the chip at once */
-    if (d && gpio_pin_get_raw(d, n) == (high ? 1 : 0)) return MCS_HAL_EBUSY;
+    if (d && gpio_pin_get_raw(d, n) == (high ? 1 : 0)) { mcs_zephyr_sleep_hooks(false, mode); return MCS_HAL_EBUSY; }
     unsigned key = irq_lock();              /* no level-interrupt storm before System OFF */
     if (d) {
         int r = gpio_pin_interrupt_configure(d, n, high ? GPIO_INT_LEVEL_HIGH : GPIO_INT_LEVEL_LOW);
-        if (r) { irq_unlock(key); return z_rc(r); }
+        if (r) { irq_unlock(key); mcs_zephyr_sleep_hooks(false, mode); return z_rc(r); }
     }
 #if Z_GRTC_WAKE
     if (ms) {
@@ -1354,6 +1451,7 @@ static int nrf_system_off(uint32_t ms, int pin, int high) {
         if (r) {
             if (d) (void)gpio_pin_interrupt_configure(d, n, GPIO_INT_DISABLE);
             irq_unlock(key);
+            mcs_zephyr_sleep_hooks(false, mode);
             return r == -EINVAL ? MCS_HAL_EINVAL : z_rc(r);    /* -EINVAL: shorter than the wake latency */
         }
     }
@@ -1399,6 +1497,7 @@ static int z_power_validate(void* ctx, int mode, uint32_t ms, int pin, int high)
 static int z_power_enter(void* ctx, int mode, uint32_t ms, int pin, int high) {
     int rc = z_power_validate(ctx, mode, ms, pin, high);
     if (rc < 0) return rc;
+    mcs_zephyr_sleep_hooks(true, MCS_POWER_SHUTDOWN);
     sys_poweroff(); /* board-specific reset/wake; no portable GPIO setup */
     return MCS_HAL_ERR;
 }
@@ -1453,6 +1552,10 @@ void mcs_zephyr_hal_init(mcs_hal_t* hal, const mcs_zephyr_cfg_t* cfg) {
     hal->pwm_set = z_pwm_set;
     hal->pwm_set16 = z_pwm_set16;
     hal->pwm_stop = z_pwm_stop;
+    /* Every channel starts at its inactive level (0 % duty with the devicetree polarity): the
+     * driver leaves an unused pin wherever pinctrl put it, which lights an active-low LED. */
+    for (int ch = 0; ch < (int)ARRAY_SIZE(g_pwm); ch++)
+        if (pwm_is_ready_dt(&g_pwm[ch])) (void)z_pwm_stop(NULL, ch);
 #endif
 #ifdef MCS_Z_DAC
     hal->dac_write = z_dac_write;
@@ -1478,6 +1581,10 @@ void mcs_zephyr_hal_init(mcs_hal_t* hal, const mcs_zephyr_cfg_t* cfg) {
     hal->mic_read = z_mic_read;
     hal->mic_close = z_mic_close;
     hal->mic_count = mic_count();
+    (void)mcs_zephyr_on_sleep(mic_sleep_hook);
+#endif
+#ifdef MCS_Z_EXT_FLASH_PM
+    (void)mcs_zephyr_on_sleep(ext_flash_sleep_hook);
 #endif
 #ifdef MCS_Z_WDT
     hal->wdt_start = z_wdt_start;

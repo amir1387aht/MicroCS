@@ -1844,11 +1844,11 @@ const App = {
     this.treeInit();
     if (this.treeExpanded.has(path)) {
       this.treeExpanded.delete(path);
-      if (this.cwd === path || this.cwd.startsWith(path + "/")) this.cwd = dirName(path);
+      if (this.cwd === path || this.cwd.startsWith(path + "/")) this.selectFolder(dirName(path));
       this.entries = this.treeDirs.get(this.cwd) || [];
       this.renderFiles();
     } else {
-      this.treeExpanded.add(path); this.cwd = path;
+      this.treeExpanded.add(path); this.selectFolder(path);
       this.renderFiles();
       await this.refresh(true);
     }
@@ -1915,18 +1915,29 @@ const App = {
     const t = this.tab();
     if (t) await this.reloadTab(t, true);
   },
+  /* The upload target folder changed: the storage bar follows it at once (each mount -
+   * "/" in RRAM, "/ext" on an SPI flash, "/SD:" ... - has its own size). */
+  selectFolder(path) {
+    if (this.cwd === path) return;
+    this.cwd = path;
+    this.refreshStorage();
+  },
   async refreshStorage() {
+    // Several folders can be clicked before the device answers: only the answer for the
+    // folder selected last may update the bar (an older df would show the other drive).
+    const dir = this.cwd, seq = (this.storageSeq = (this.storageSeq || 0) + 1);
     try {
-      const r = await dev.op(() => dev.cmd("df " + this.cwd));
+      const r = await dev.op(() => dev.cmd("df " + dir));
+      if (seq !== this.storageSeq || dir !== this.cwd) return;   // a newer refresh owns the bar
       const t = new TextDecoder().decode(r.out);
       const m = /^(\S+) (\S+) (\d+) KB total, (\d+) KB used, (\d+) KB free/m.exec(t);
       if (r.status === "OK" && m) {
         const total = +m[3] * 1024, used = +m[4] * 1024, pct = total ? (used / total) * 100 : 0;
-        $("stLabel").textContent = `Storage · ${m[2]}`;
+        $("stLabel").textContent = `Storage · ${m[1]} · ${m[2]}`;   // mount and format: "/ext · littlefs"
         $("stText").textContent = `${fmtBytes(total - used)} free of ${fmtBytes(total)}`;
         $("stBar").style.width = Math.max(1, pct).toFixed(1) + "%";
         $("stBarWrap").classList.toggle("full", pct > 90);
-        this.storage = { dir: this.cwd, free: total - used };
+        this.storage = { dir, free: total - used };
       } else { $("stLabel").textContent = "Storage"; $("stText").textContent = "size unknown"; this.storage = null; }
     } catch {}
     // Filesystem failure must not suppress memory telemetry.
@@ -2046,7 +2057,7 @@ const App = {
           else if (action === "mv") this.rename(path);
           else if (action === "rm") this.remove(path, it.dir);
           else if (it.dir) this.toggleFolder(path);
-          else { this.cwd = folder; this.entries = this.treeDirs.get(folder) || []; this.openPath(path, it.size); }
+          else { this.selectFolder(folder); this.entries = this.treeDirs.get(folder) || []; this.openPath(path, it.size); }
         };
         row.onfocus = () => { list.querySelectorAll('[role="treeitem"]').forEach(r => r.tabIndex = r === row ? 0 : -1); };
         row.onkeydown = e => {

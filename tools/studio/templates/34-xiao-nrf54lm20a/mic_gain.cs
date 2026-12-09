@@ -2,19 +2,21 @@
 // the firmware switches it on before the first capture). Microphone.Level(mic, samples) is the
 // RMS of the next `samples` samples with the DC offset removed, 0..32767; Microphone.Open's
 // fourth argument is the gain, -20..20 dB in 0.5 dB steps (ArgumentOutOfRangeException outside).
-// Speak, clap or tap the board; Stop to end. The gain steps up every 3 seconds.
+// Speak, clap or tap the board; Stop to end. The gain steps down every 3 seconds.
+// Audio arrives in 10 ms blocks: Microphone.Read(0, 160) returns 10 ms at 16 kHz as soon as it
+// is captured. The meter averages 100 ms per line only to keep the console readable.
 if (!Hal.Has("Microphone")) { Console.WriteLine("no microphone in this firmware"); return; }
 
 int rate = 16000;
 int window = 1600;                             // 100 ms per reading
-int[] gains = new[] { 0, 10, 20, -10 };
+int[] gains = new[] { 20, 10, 0 };          // dB; the MSM261 is quiet, start loud
 int peak = 0;
 int round = 0;
 while (true) {
     int gain = gains[round % gains.Length];
     round++;
     Microphone.Open(0, rate, 1, gain);
-    Microphone.Level(0, 320);                  // drop 20 ms: the microphone's start-up transient
+    Microphone.Level(0, 480);                  // drop 30 ms: the microphone's start-up
     Console.WriteLine($"--- gain {gain} dB");
     for (int i = 0; i < 30; i++) {
         int level = Microphone.Level(0, window);

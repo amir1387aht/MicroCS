@@ -21,8 +21,11 @@ if name=='dpkg':
     assert a==['--print-architecture']
     print(os.environ.get('TEST_ARCH','amd64')); sys.exit(0)
 if name=='timeout':
-    assert a[:1]==['--kill-after=15s'] and a[1] in ('5m','10m')
+    assert a[:1]==['--kill-after=15s'] and a[1] in ('5m','10m','25m')
     os.execvp(a[2],a[2:])
+if name=='sudo' and a[:2]==['-n','chown']:
+    assert a[2]=='-R' and a[4]==os.environ['CI_APT_CACHE']
+    sys.exit(0)
 if name=='sudo':
     assert a[:3]==['-n','env','DEBIAN_FRONTEND=noninteractive']
     os.environ['DEBIAN_FRONTEND']='noninteractive'
@@ -45,6 +48,12 @@ if 'update' in a:
     assert 'APT::Update::Error-Mode=any' in a
     sys.exit(int(os.environ.get('UPDATE_RC','0')))
 assert 'install' in a and '--no-install-recommends' in a
+cache=os.environ.get('CI_APT_CACHE')
+if cache:
+    assert 'Dir::Cache::Archives='+cache+'/' in a and 'APT::Keep-Downloaded-Packages=true' in a
+    assert Path(cache,'partial').is_dir()
+else:
+    assert not any(x.startswith('Dir::Cache::Archives=') for x in a)
 assert a[-2:]==['gcc-arm-none-eabi','libnewlib-arm-none-eabi']
 sys.exit(int(os.environ.get('INSTALL_RC','0')))
 '''
@@ -53,10 +62,10 @@ sys.exit(int(os.environ.get('INSTALL_RC','0')))
         p.write_text(mock)
         p.chmod(0o755)
     env = dict(os.environ, PATH=str(d)+os.pathsep+os.environ['PATH'], APT_TEST_LOG=str(d/'log'))
-    def run(args, update=0, install=0, arch="amd64", suite="noble"):
+    def run(args, update=0, install=0, arch="amd64", suite="noble", extra=None):
         (d/'log').write_text('')
         r=subprocess.run(['sh',str(ROOT/'tools/ci_apt.sh')]+args,
-                         env=dict(env,UPDATE_RC=str(update),INSTALL_RC=str(install),TEST_ARCH=arch,TEST_SUITE=suite),capture_output=True,text=True)
+                         env=dict(env,UPDATE_RC=str(update),INSTALL_RC=str(install),TEST_ARCH=arch,TEST_SUITE=suite,**(extra or {})),capture_output=True,text=True)
         rows=[json.loads(x) for x in (d/'log').read_text().splitlines()]
         for row in rows:
             for arg in row:
@@ -77,4 +86,13 @@ sys.exit(int(os.environ.get('INSTALL_RC','0')))
     assert rc==2 and not rows
     rc, rows=run([])
     assert rc==2 and not rows
-print('PASS CI APT: official signed HTTPS sources, architecture selection, cleanup, bounded waits and failure propagation')
+    # longer install budget + a .deb cache directory handed back to the runner user
+    cache=str(d/'debs')
+    rc, rows=run(args,extra={'CI_APT_INSTALL_TIMEOUT':'25m','CI_APT_CACHE':cache})
+    assert rc==0 and [row[2] for row in rows if row[0]=='timeout']==['5m','25m']
+    assert any(row[:3]==['sudo','-n','chown'] for row in rows)
+    rc, rows=run(args,extra={'CI_APT_INSTALL_TIMEOUT':'10m; rm'})
+    assert rc==2 and not any(row[0]=='apt-get' for row in rows)
+    rc, rows=run(args,extra={'CI_APT_CACHE':'relative/dir'})
+    assert rc==2 and not any(row[0]=='apt-get' for row in rows)
+print('PASS CI APT: official signed HTTPS sources, architecture selection, cleanup, bounded waits, .deb cache and failure propagation')

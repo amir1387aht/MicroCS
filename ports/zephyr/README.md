@@ -124,14 +124,14 @@ west flash          # the on-board SAMD11 CMSIS-DAP debugger over USB; --recover
 | C# | XIAO nRF54LM20A |
 |---|---|
 | console | UART20 via the on-board USB debugger, 115200 |
-| `Microphone.Open(0, 16000)` | the on-board MSM261 PDM microphone on PDM20 (CLK P1.13, DIN P1.14), powered by the nPM1300's LDO1 (switched on before the first capture) |
+| `Microphone.Open(0, 16000)` | the on-board MSM261 PDM microphone on PDM20 (CLK P1.13, DIN P1.14), powered by the nPM1300's LDO1 (switched on before the first capture); 10 ms blocks, `queue-size = <16>` |
 | `Imu.Accel()`, `Imu.Name` | the on-board IMU on I2C30: LSM6DS3TR-C, or LSM6DSV16X on the late V1 batch and V2 (also on LDO1; probed after it is on) |
 | `Charger.Status` | the nPM1300's charger |
 | `UART.Open(1)` | UART21 = D6 TX / D7 RX |
 | `I2C.Open(0)` / `I2C.Open(1)` | I2C22 = D4 SDA / D5 SCL; I2C30 = the on-board IMU (0x6A) |
 | SPI bus 0 | SPI23 = D8 SCK / D9 MISO / D10 MOSI |
 | `ADC.Read(0..7)` | AIN0..AIN7, 0..3.6 V |
-| `PWM.Set(0..2)`, `"LED0".."LED2"` | the RGB LED (blue, red, green; active low) |
+| `PWM.Set(0..2)`, `"LED0".."LED2"` | the RGB LED: PWM 0 red (P1.22), 1 blue (P1.23), 2 green (P1.24); inverted in the devicetree, so duty 1.0 = full brightness |
 | `"SW0"` | the user button (P0.09, active low) |
 | `Ble` | `"-DEXTRA_CONF_FILE=overlay-ble.conf;overlay-ble-passkey.conf"` |
 | files `/` | internal RRAM, the DK's layout: firmware 1024 KB, LittleFS 996 KB at 0x100000, BLE settings 16 KB (= 2036 KB) |
@@ -152,6 +152,26 @@ unpowered (level 0). The board overlay keeps LDO1 off at boot and marks both IMU
 waits 20 ms (100 ms before the first capture), and initializes `imu0` and then `mcs-imu1`, keeping
 the chip that answers. The first `Imu` reading sets +-4 g / +-500 dps at 104 Hz (120 Hz on the
 LSM6DSV16X): Zephyr's drivers leave the sensor powered down until a rate is set.
+
+**Power.** Everything on the board can be put into its lowest state:
+
+| | how | wake / back |
+|---|---|---|
+| IMU | `Imu.Sleep()`, `Imu.SetPower(accel, gyro)` (chip power-down, settings kept) | `Imu.Wake()` - the next reading waits for a fresh sample |
+| microphone | `Microphone.Close(0)` (the PDM clock stops, the microphone sleeps) | `Microphone.Open(...)` |
+| RGB LED | `PWM.Stop(ch)` / duty 0 (off at boot) | `PWM.Set(...)` |
+| nRF54 | `Power.LightSleep(ms)` (idle, RAM and the console kept) | timer, GPIO edge |
+| board | `Power.DeepSleep(ms)` (System OFF; IMU, microphone and SPI flash powered down first) | timer, wake pin - `Power.SetWakePin(Imu.TapPin, true)` wakes on a tap |
+| board | `Power.Shutdown()` | reset |
+| everything | `Pmic.Hibernate(ms)`: every regulator off, battery only | the PMIC timer, USB plugged in |
+
+`CONFIG_MICROCS_IMU_AUTOSTART=n` keeps the IMU off until a script uses it. Your own drivers can join
+the System OFF / hibernate sequence with `mcs_zephyr_on_sleep()` (`mcs_port_zephyr.h`).
+
+**Taps.** `Imu.Tap(Imu.TapSingle | Imu.TapDouble)`, then `Imu.ReadTap()` (0, `Imu.TapSingle`,
+`Imu.TapDouble`) and `Imu.TapDirection` ("+Z" ...); optional threshold in g (0.75) and double-tap
+window in ms (500). Needs the LSM6DS3TR-C (the LSM6DSV16X of late boards throws
+NotSupportedException). The accelerometer runs at 416 Hz while taps are on.
 
 **Two hardware versions.** Seeed ships the board in two versions, and the release has firmware for
 each (`sh tools/build_nrf54_firmware.sh --target xiao_nrf54lm20a | xiao_nrf54lm20a_v2`):
