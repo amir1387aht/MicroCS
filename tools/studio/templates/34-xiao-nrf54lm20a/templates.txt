@@ -97,6 +97,5 @@ Radio.ChannelRssi over 2400 .. 2480 MHz: Wi-Fi and Bluetooth activity as a text 
 
 [ble_radio_switch.cs] Bluetooth LE and the radio, one at a time
 requires: Ble, Ble.Advertise, Format
-min firmware: 2.2.0
 The same firmware switches between BLE advertising and ESB: Ble.Disable() frees the radio,
 Radio.Close() hands it back.

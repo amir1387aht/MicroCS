@@ -379,6 +379,9 @@
 #ifndef MCS_HAL_MAX_XFER
 #define MCS_HAL_MAX_XFER          256    /* largest transfer per call (buffers on the C stack) */
 #endif
+#ifndef MCS_MIC_READ_MAX
+#define MCS_MIC_READ_MAX          65536    /* samples per Microphone.Read (array on the C# heap) */
+#endif
 #ifndef MCS_HAL_EVENT_QUEUE
 #define MCS_HAL_EVENT_QUEUE       32    /* ISR -> VM event ring (power of two) */
 #endif
