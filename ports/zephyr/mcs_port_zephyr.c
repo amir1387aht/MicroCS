@@ -7,6 +7,9 @@
 #ifdef MCS_Z_IMU
 #include "mcs_port_zephyr_imu.h"
 #endif
+#ifdef MCS_Z_RADIO
+#include "mcs_port_zephyr_radio.h"
+#endif
 #include <string.h>
 #include <zephyr/kernel.h>
 #include <zephyr/version.h>
@@ -757,7 +760,7 @@ static int z_i2s_read(void* ctx, int bus, uint8_t* buf, size_t n, uint32_t timeo
  * PDM20, P1.13 CLK / P1.14 DIN, powered from the nPM1300 LDO1), then node labels pdm20 / pdm0;
  * microphone 1 = alias mcs-mic1. Zephyr's DMIC API (CONFIG_AUDIO=y, CONFIG_AUDIO_DMIC=y):
  * 16-bit PCM in blocks of MCS_ZEPHYR_MIC_BLOCK_MS from a memory slab. The PDM clock range
- * MCS_ZEPHYR_MIC_CLK_MIN / _MAX suits common PDM microphones (1.0 .. 3.2 MHz). */
+ * MCS_ZEPHYR_MIC_CLK_MIN / _MAX suits common PDM microphones (1.0 .. 3.5 MHz, as Seeed's samples). */
 #if defined(CONFIG_AUDIO_DMIC)
 #include <zephyr/audio/dmic.h>
 #if defined(CONFIG_REGULATOR)
@@ -770,16 +773,15 @@ static int z_i2s_read(void* ctx, int bus, uint8_t* buf, size_t n, uint32_t timeo
 #if DT_NODE_HAS_STATUS(MIC0_NODE, okay) || \
     (DT_NODE_EXISTS(DT_ALIAS(mcs_mic1)) && DT_NODE_HAS_STATUS(DT_ALIAS(mcs_mic1), okay))
 #define MCS_Z_MIC 1
-/* Low latency: a read can only return a block once the DMA has filled it, so the block length
- * is the latency - 10 ms (160 samples at 16 kHz). Zephyr's nRF PDM driver stops capturing for
- * good when it has no free block for the next DMA buffer or its RX queue (devicetree
- * `queue-size`, default 4) is full, so there are queue-size + 3 blocks (2 in DMA, 1 being read):
- * with `queue-size = <16>` (XIAO nRF54LM20A) a script can fall ~150 ms behind. A stream that
- * stopped anyway is restarted by the next read. Blocks are sized for one microphone (mono) at
- * the highest rate: 48 kHz x 10 ms x 2 bytes = 960 B, 19 blocks = 18 KB; stereo still works,
- * with 5 ms blocks. */
+/* Capture runs on its own thread, as in Seeed's XIAO nRF54LM20A samples: it starts the PDM
+ * stream, takes every block the DMA finishes (MCS_ZEPHYR_MIC_BLOCK_MS of audio), copies it into
+ * a ring buffer of MCS_ZEPHYR_MIC_RING bytes and hands the block straight back, so the driver
+ * never runs out of buffers however long the script pauses - the ring just drops its oldest
+ * audio (0.5 s at 16 kHz mono by default). Microphone.Read / Level copy from the ring. A stream
+ * that delivers nothing for MCS_ZEPHYR_MIC_START_MS raises TimeoutException ("no audio from the
+ * PDM driver") instead of returning silence. Power-up as Seeed's mic_init: rail on, 100 ms. */
 #ifndef MCS_ZEPHYR_MIC_BLOCK_MS
-#define MCS_ZEPHYR_MIC_BLOCK_MS 10            /* ms of audio per DMA block (at most) = latency */
+#define MCS_ZEPHYR_MIC_BLOCK_MS 10            /* ms of audio per DMA block */
 #endif
 #ifndef MCS_ZEPHYR_MIC_MAX_RATE
 #define MCS_ZEPHYR_MIC_MAX_RATE 48000
@@ -790,11 +792,20 @@ static int z_i2s_read(void* ctx, int bus, uint8_t* buf, size_t n, uint32_t timeo
 #ifndef MCS_ZEPHYR_MIC_BLOCKS
 #define MCS_ZEPHYR_MIC_BLOCKS (DT_PROP_OR(MIC0_NODE, queue_size, 4) + 3)
 #endif
+#ifndef MCS_ZEPHYR_MIC_RING
+#define MCS_ZEPHYR_MIC_RING 16384             /* captured audio waiting for the script (bytes) */
+#endif
+#ifndef MCS_ZEPHYR_MIC_START_MS
+#define MCS_ZEPHYR_MIC_START_MS 1000          /* first block must arrive within this */
+#endif
 #ifndef MCS_ZEPHYR_MIC_CLK_MIN
 #define MCS_ZEPHYR_MIC_CLK_MIN 1000000
 #endif
 #ifndef MCS_ZEPHYR_MIC_CLK_MAX
-#define MCS_ZEPHYR_MIC_CLK_MAX 3200000
+#define MCS_ZEPHYR_MIC_CLK_MAX 3500000        /* Seeed's samples: 1.0 .. 3.5 MHz */
+#endif
+#ifndef MCS_ZEPHYR_MIC_STACK
+#define MCS_ZEPHYR_MIC_STACK 1536
 #endif
 #define MIC_BLOCK_MAX MCS_ZEPHYR_MIC_BLOCK_BYTES
 #ifdef CONFIG_DCACHE_LINE_SIZE
@@ -808,12 +819,23 @@ static const struct device* const g_mic[] = {
     COND_CODE_1(DT_NODE_EXISTS(DT_ALIAS(mcs_mic1)), (MIC_DEV(DT_ALIAS(mcs_mic1))), (NULL)),
 };
 K_MEM_SLAB_DEFINE_STATIC(g_mic_slab, MIC_BLOCK_MAX, MCS_ZEPHYR_MIC_BLOCKS, MIC_ALIGN);
+static uint8_t g_mic_ring[MCS_ZEPHYR_MIC_RING] __aligned(4);
 static struct {
-    bool on;
-    uint8_t* blk; size_t len, pos;           /* the block being handed out */
-    uint32_t block_ms;                       /* audio per block: a read waiting 3x this is a stall */
-    bool flowing;                            /* a block arrived since (re)start: stall check armed */
-} g_mics[ARRAY_SIZE(g_mic)];
+    volatile int active;                     /* microphone being captured, -1 = none */
+    volatile bool run;                       /* capture thread: keep going */
+    volatile bool running;                   /* capture thread: inside a session */
+    uint32_t head, count;                    /* ring: oldest byte, bytes stored */
+    uint32_t frame;                          /* bytes per sample frame (2 mono, 4 stereo) */
+    uint32_t block_ms;
+    volatile uint32_t blocks;                /* blocks received this session */
+    volatile uint32_t dropped;               /* bytes overwritten before the script read them */
+    volatile int error;                      /* driver error that ended the session */
+    int64_t started_at;
+} g_mc = { .active = -1 };
+static struct k_spinlock g_mic_lock;
+static K_SEM_DEFINE(g_mic_data, 0, 1);       /* new audio in the ring */
+static K_SEM_DEFINE(g_mic_go, 0, 1);         /* start a session */
+static K_SEM_DEFINE(g_mic_done, 0, 1);       /* session ended */
 static const struct device* mic_of(int m) {
     return m >= 0 && m < (int)ARRAY_SIZE(g_mic) && g_mic[m] && device_is_ready(g_mic[m]) ? g_mic[m] : NULL;
 }
@@ -823,62 +845,132 @@ static uint8_t mic_count(void) {          /* a driver that failed to start count
     while (n < ARRAY_SIZE(g_mic) && mic_of(n)) n++;
     return n;
 }
-static void mic_release(int m) {
-    if (g_mics[m].blk) { k_mem_slab_free(&g_mic_slab, g_mics[m].blk); g_mics[m].blk = NULL; }
-    g_mics[m].len = g_mics[m].pos = 0;
+static void mic_ring_put(const uint8_t* d, size_t n) {
+    k_spinlock_key_t k = k_spin_lock(&g_mic_lock);
+    if (n > MCS_ZEPHYR_MIC_RING) { d += n - MCS_ZEPHYR_MIC_RING; g_mc.dropped += n - MCS_ZEPHYR_MIC_RING; n = MCS_ZEPHYR_MIC_RING; }
+    uint32_t over = g_mc.count + n > MCS_ZEPHYR_MIC_RING ? g_mc.count + (uint32_t)n - MCS_ZEPHYR_MIC_RING : 0;
+    over += (g_mc.frame - over % g_mc.frame) % g_mc.frame;   /* drop whole frames (keep L/R order) */
+    if (over > g_mc.count) over = g_mc.count;
+    g_mc.head = (g_mc.head + over) % MCS_ZEPHYR_MIC_RING; g_mc.count -= over; g_mc.dropped += over;
+    uint32_t tail = (g_mc.head + g_mc.count) % MCS_ZEPHYR_MIC_RING;
+    size_t first = MIN(n, (size_t)(MCS_ZEPHYR_MIC_RING - tail));
+    memcpy(g_mic_ring + tail, d, first);
+    memcpy(g_mic_ring, d + first, n - first);
+    g_mc.count += (uint32_t)n;
+    k_spin_unlock(&g_mic_lock, k);
+}
+static size_t mic_ring_get(uint8_t* out, size_t n) {
+    k_spinlock_key_t k = k_spin_lock(&g_mic_lock);
+    n = MIN(n, (size_t)g_mc.count);
+    size_t first = MIN(n, (size_t)(MCS_ZEPHYR_MIC_RING - g_mc.head));
+    memcpy(out, g_mic_ring + g_mc.head, first);
+    memcpy(out + first, g_mic_ring, n - first);
+    g_mc.head = (g_mc.head + (uint32_t)n) % MCS_ZEPHYR_MIC_RING; g_mc.count -= (uint32_t)n;
+    k_spin_unlock(&g_mic_lock, k);
+    return n;
+}
+/* hand back every block the driver still holds (after STOP), as Seeed's drain_after_stop */
+static void mic_drain(const struct device* d) {
+    int64_t deadline = k_uptime_get() + 200;
+    void* b; size_t sz;
+    do {
+        while (dmic_read(d, 0, &b, &sz, 0) == 0) k_mem_slab_free(&g_mic_slab, b);
+        if (k_mem_slab_num_used_get(&g_mic_slab) == 0) return;
+        k_msleep(5);
+    } while (k_uptime_get() < deadline);
+}
+static void mic_thread(void* p1, void* p2, void* p3) {
+    ARG_UNUSED(p1); ARG_UNUSED(p2); ARG_UNUSED(p3);
+    for (;;) {
+        k_sem_take(&g_mic_go, K_FOREVER);
+        int m = g_mc.active;
+        const struct device* d = mic_of(m);
+        g_mc.running = true;
+        int rc = d ? dmic_trigger(d, DMIC_TRIGGER_START) : -ENODEV;
+        if (rc) g_mc.error = rc;
+        while (!rc && g_mc.run) {
+            void* b; size_t sz;
+            rc = dmic_read(d, 0, &b, &sz, (int32_t)(g_mc.block_ms + 200));
+            if (rc == -EAGAIN || rc == -ETIMEDOUT) {
+                /* the driver stopped on its own (it never should with this thread draining
+                 * it): start it again, unless no block ever came */
+                if (!g_mc.blocks) { rc = 0; if (k_uptime_get() - g_mc.started_at > MCS_ZEPHYR_MIC_START_MS) { g_mc.error = -ETIMEDOUT; k_sem_give(&g_mic_data); } continue; }
+                (void)dmic_trigger(d, DMIC_TRIGGER_STOP);
+                mic_drain(d);
+                rc = dmic_trigger(d, DMIC_TRIGGER_START);
+                if (rc) g_mc.error = rc;
+                continue;
+            }
+            if (rc) { g_mc.error = rc; break; }
+            if (sz && sz <= MIC_BLOCK_MAX && g_mc.run) {
+                mic_ring_put((const uint8_t*)b, sz);
+                g_mc.blocks++;
+                g_mc.error = 0;
+                k_sem_give(&g_mic_data);
+            }
+            k_mem_slab_free(&g_mic_slab, b);
+        }
+        if (d) { (void)dmic_trigger(d, DMIC_TRIGGER_STOP); mic_drain(d); }
+        g_mc.running = false;
+        k_sem_give(&g_mic_data);              /* wake a reader waiting on a dead stream */
+        k_sem_give(&g_mic_done);
+    }
+}
+K_THREAD_DEFINE(g_mic_tid, MCS_ZEPHYR_MIC_STACK, mic_thread, NULL, NULL, NULL,
+                K_PRIO_COOP(CONFIG_NUM_COOP_PRIORITIES - 1), 0, 0);
+static void mic_stop_session(void) {
+    if (!g_mc.running && g_mc.active < 0) return;
+    g_mc.run = false;
+    if (g_mc.running) (void)k_sem_take(&g_mic_done, K_MSEC(g_mc.block_ms + 500));
+    k_sem_reset(&g_mic_done);
+    g_mc.active = -1;
 }
 static int z_mic_close(void* ctx, int m);
-/* System OFF / hibernate: stop open microphones (the PDM clock stops, the microphone sleeps) */
+/* System OFF / hibernate: stop the capture (the PDM clock stops, the microphone sleeps) */
 static void mic_sleep_hook(bool enter, int mode) {
     (void)mode;
-    if (!enter) return;
-    for (int m = 0; m < (int)ARRAY_SIZE(g_mic); m++) if (g_mics[m].on) (void)z_mic_close(NULL, m);
+    if (enter && g_mc.active >= 0) (void)z_mic_close(NULL, g_mc.active);
 }
 static int z_mic_close(void* ctx, int m) {
     (void)ctx;
     const struct device* d = mic_of(m);
     if (!d) return MCS_HAL_ENOTSUP;
-    if (g_mics[m].on) (void)dmic_trigger(d, DMIC_TRIGGER_STOP);
-    mic_release(m);
-    /* hand back blocks still queued in the driver */
+    if (g_mc.active == m) mic_stop_session();
+    /* blocks still queued in the driver go back to the slab */
     void* b; size_t n;
-    while (g_mics[m].on && dmic_read(d, 0, &b, &n, 0) == 0) k_mem_slab_free(&g_mic_slab, b);
-    g_mics[m].on = false;
+    while (dmic_read(d, 0, &b, &n, 0) == 0) k_mem_slab_free(&g_mic_slab, b);
     return 0;
 }
 #ifndef MCS_ZEPHYR_MIC_POWER_MS
-#define MCS_ZEPHYR_MIC_POWER_MS 100           /* supply ramp + PDM microphone start-up */
+#define MCS_ZEPHYR_MIC_POWER_MS 100           /* supply ramp + PDM microphone start-up (Seeed: 100) */
 #endif
 /* A microphone on a switchable rail (alias mcs-mic-power, a regulator - the XIAO nRF54LM20A's
- * nPM1300 LDO1, which its board files turn on during driver init only when nothing goes wrong):
- * switched on before the first capture and left on (reference counted, shared with the IMU). */
+ * nPM1300 LDO1): switched on before the first capture and left on (reference counted, shared
+ * with the IMU). Seeed's mic_init waits 100 ms after enabling it; so does the first Open here,
+ * also when the IMU had switched the rail on already (the microphone's own start-up). */
 static void mic_power_on(void) {
 #if defined(CONFIG_REGULATOR) && DT_NODE_HAS_STATUS_OKAY(DT_ALIAS(mcs_mic_power))
     static bool on;
     const struct device* rail = DEVICE_DT_GET(DT_ALIAS(mcs_mic_power));
     if (on || !device_is_ready(rail)) return;
-    bool was_on = regulator_is_enabled(rail);   /* the IMU switches LDO1 on at boot */
     if (regulator_enable(rail) == 0) {
         on = true;
-        if (!was_on) k_msleep(MCS_ZEPHYR_MIC_POWER_MS);   /* only when this switched it on */
+        k_msleep(MCS_ZEPHYR_MIC_POWER_MS);
     }
 #endif
 }
 static int z_mic_open(void* ctx, int m, const mcs_mic_cfg_t* c) {
     const struct device* d = mic_of(m);
     if (!d) return MCS_HAL_ENOTSUP;
-    mic_power_on();
-    for (int i = 0; i < (int)ARRAY_SIZE(g_mic); i++)      /* one slab: one microphone at a time */
-        if (g_mics[i].on && i != m) return MCS_HAL_EBUSY;
-    if (g_mics[m].on) z_mic_close(ctx, m);
+    if (g_mc.active >= 0 && g_mc.active != m) return MCS_HAL_EBUSY;   /* one ring: one microphone */
+    if (g_mc.active == m) z_mic_close(ctx, m);
     if (c->sample_rate > MCS_ZEPHYR_MIC_MAX_RATE) return MCS_HAL_EINVAL;
+    mic_power_on();
     uint32_t frame = 2u * c->channels;                       /* bytes per sample frame */
     uint32_t bytes = frame * c->sample_rate * MCS_ZEPHYR_MIC_BLOCK_MS / 1000u;
     if (bytes > MIC_BLOCK_MAX) bytes = MIC_BLOCK_MAX;
     bytes -= bytes % (frame * 2u);                           /* whole frames, 4-byte aligned */
     if (!bytes) return MCS_HAL_EINVAL;
-    g_mics[m].block_ms = (uint32_t)((uint64_t)bytes * 1000u / (frame * c->sample_rate)) + 1u;
-    g_mics[m].flowing = false;               /* clock + decimation start-up: no stall check yet */
     struct pcm_stream_cfg stream = {
         .pcm_rate = c->sample_rate, .pcm_width = 16,
         .block_size = (uint16_t)bytes,
@@ -894,58 +986,33 @@ static int z_mic_open(void* ctx, int m, const mcs_mic_cfg_t* c) {
     if (c->channels == 2) cfg.channel.req_chan_map_lo |= dmic_build_channel_map(1, 0, PDM_CHAN_RIGHT);
     int r = dmic_configure(d, &cfg);
     if (r) return z_rc(r);
-    mic_release(m);
-    r = dmic_trigger(d, DMIC_TRIGGER_START);
-    if (r) return z_rc(r);
-    g_mics[m].on = true;
+    k_spinlock_key_t k = k_spin_lock(&g_mic_lock);
+    g_mc.head = g_mc.count = 0;
+    g_mc.frame = frame;
+    k_spin_unlock(&g_mic_lock, k);
+    g_mc.block_ms = (uint32_t)((uint64_t)bytes * 1000u / (frame * c->sample_rate)) + 1u;
+    g_mc.blocks = 0; g_mc.dropped = 0; g_mc.error = 0;
+    g_mc.started_at = k_uptime_get();
+    k_sem_reset(&g_mic_data);
+    g_mc.active = m;
+    g_mc.run = true;
+    k_sem_give(&g_mic_go);
     return 0;
-}
-/* The driver stopped (no free block / full queue while the script was busy): hand back what it
- * queued and start it again. Blocks of the old stream are dropped; capture resumes from now. */
-static void mic_restart(const struct device* d, int m) {
-    mic_release(m);
-    /* STOP takes effect at the end of the current DMA buffer; START is ignored until then */
-    (void)dmic_trigger(d, DMIC_TRIGGER_STOP);
-    k_msleep(g_mics[m].block_ms + 10u);
-    void* b; size_t n;
-    while (dmic_read(d, 0, &b, &n, 0) == 0) k_mem_slab_free(&g_mic_slab, b);
-    (void)dmic_trigger(d, DMIC_TRIGGER_START);
-    g_mics[m].flowing = false;
 }
 static int z_mic_read(void* ctx, int m, uint8_t* buf, size_t n, uint32_t timeout_ms) {
     (void)ctx;
-    const struct device* d = mic_of(m);
-    if (!d) return MCS_HAL_ENOTSUP;
-    if (!g_mics[m].on) return MCS_HAL_ERR;            /* not open */
-    size_t done = 0;
+    if (!mic_of(m)) return MCS_HAL_ENOTSUP;
+    if (g_mc.active != m) return MCS_HAL_ERR;           /* not open */
     n &= ~(size_t)1;
-    bool restarted = false;
-    while (done < n) {
-        if (g_mics[m].pos >= g_mics[m].len) {
-            mic_release(m);
-            void* b; size_t sz;
-            /* a running stream delivers a block every block_ms: once blocks flowed, waiting
-             * 3 blocks + 20 ms means the driver stopped (not checked during start-up) */
-            uint32_t stall = 3u * g_mics[m].block_ms + 20u;
-            bool check = g_mics[m].flowing && !restarted;
-            int32_t wait = done ? 0 : (int32_t)(check && timeout_ms > stall ? stall : timeout_ms);
-            int r = dmic_read(d, 0, &b, &sz, wait);
-            if ((r == -EAGAIN || r == -ETIMEDOUT) && !done && check && timeout_ms > (uint32_t)wait) {
-                mic_restart(d, m);
-                restarted = true;
-                timeout_ms -= (uint32_t)wait;
-                r = dmic_read(d, 0, &b, &sz, (int32_t)timeout_ms);
-            }
-            if (r == -EAGAIN || r == -ETIMEDOUT || (r && done)) break;   /* nothing (more) yet */
-            if (r) return z_rc(r);
-            g_mics[m].blk = b; g_mics[m].len = sz; g_mics[m].pos = 0;
-            g_mics[m].flowing = true;
-        }
-        size_t k = MIN(n - done, g_mics[m].len - g_mics[m].pos);
-        memcpy(buf + done, g_mics[m].blk + g_mics[m].pos, k);
-        g_mics[m].pos += k; done += k;
+    int64_t deadline = k_uptime_get() + timeout_ms;
+    for (;;) {
+        size_t got = mic_ring_get(buf, n);
+        if (got) return (int)got;
+        if (g_mc.error) return g_mc.error == -ETIMEDOUT ? MCS_HAL_ETIMEOUT : z_rc(g_mc.error);
+        int64_t left = deadline - k_uptime_get();
+        if (left <= 0) return g_mc.blocks ? 0 : MCS_HAL_ETIMEOUT;   /* nothing ever arrived */
+        (void)k_sem_take(&g_mic_data, K_MSEC(MIN(left, 50)));
     }
-    return (int)done;
 }
 #endif
 #endif
@@ -1608,6 +1675,9 @@ void mcs_zephyr_hal_init(mcs_hal_t* hal, const mcs_zephyr_cfg_t* cfg) {
 #endif
 #ifdef MCS_Z_IMU
     mcs_zephyr_imu_register();                    /* "imu" driver (not part of MicroCS's HAL) */
+#endif
+#ifdef MCS_Z_RADIO
+    mcs_zephyr_radio_register();                  /* "radio" driver: C# Radio (proprietary 2.4 GHz / ESB) */
 #endif
 #if MCS_ENABLE_BLE
     mcs_ble_set(mcs_zephyr_ble());                /* C# Ble ... on the Zephyr host (CONFIG_MICROCS_BLE) */

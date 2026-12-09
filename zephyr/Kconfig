@@ -201,7 +201,8 @@ config MICROCS_IMU
 	depends on SENSOR
 	help
 	  Adds ports/zephyr/mcs_port_zephyr_imu.c: a C# `Imu` class (Accel, Gyro, Read, Temperature,
-	  Configure, Name) on the devicetree alias `imu0`, or `mcs-imu1` when that one does not
+	  Configure, Name, power, taps with Imu.OnTap callbacks on INT1, a FIFO sample stream; taps and
+	  the stream run on an IMU thread of their own) on the devicetree alias `imu0`, or `mcs-imu1` when that one does not
 	  answer (Seeed Studio XIAO nRF54LM20A: the LSM6DS3TR-C or LSM6DSV16X; its supply, alias
 	  `mcs-imu-power`, is switched on first and `zephyr,deferred-init` nodes probed after it). Works with any Zephyr sensor driver that reports
 	  SENSOR_CHAN_ACCEL_XYZ / SENSOR_CHAN_GYRO_XYZ, not only LSM6DSx. Registered as a MicroCS
@@ -217,6 +218,33 @@ config MICROCS_IMU_AUTOSTART
 	  Set +-4 g / +-500 dps at 104 Hz when the firmware starts, so the first Imu reading does
 	  not wait. With n the IMU stays powered down (a few uA) until a script uses it (Imu.Accel,
 	  Imu.Wake, Imu.Tap ...). Imu.Sleep() / Imu.SetPower() switch it at run time either way.
+
+config MICROCS_IMU_STREAM_SAMPLES
+	int "Imu.StartStream buffer (samples)"
+	depends on MICROCS_IMU
+	default 512
+	range 32 4096
+	help
+	  Accelerometer + gyroscope samples (12 bytes each) the firmware keeps between two
+	  Imu.ReadSamples calls; allocated from the system heap while a stream runs. 512 samples
+	  hold ~0.5 s at 1 kHz.
+
+config MICROCS_RADIO
+	bool "Radio class (nRF proprietary 2.4 GHz radio: raw packets and Enhanced ShockBurst)"
+	depends on SOC_FAMILY_NORDIC_NRF
+	select DYNAMIC_INTERRUPTS
+	select DYNAMIC_DIRECT_INTERRUPTS if BT && BT_LL_SW_SPLIT && CPU_CORTEX_M
+	select BT_CTLR_DYNAMIC_INTERRUPTS if BT && BT_LL_SW_SPLIT
+	help
+	  Adds ports/zephyr/mcs_port_zephyr_radio.c: a C# `Radio` class on the SoC's radio in
+	  Nordic's own modes (1 / 2 Mbit/s, 4 Mbit/s on nRF54L, 250 kbit/s on chips that have it):
+	  raw packets, or Enhanced ShockBurst (the nRF24L01+ / nRF Connect SDK `esb` format) with
+	  acknowledgements, retransmissions and acknowledgement payloads. It shares the radio with
+	  Bluetooth LE one at a time in the same firmware: Ble.Disable() then Radio.Open(),
+	  Radio.Close() then Ble.Enable(). The radio interrupt is connected at run time, so this
+	  selects DYNAMIC_INTERRUPTS and, with Zephyr's Bluetooth controller, its run-time
+	  interrupt connection (BT_CTLR_DYNAMIC_INTERRUPTS, DYNAMIC_DIRECT_INTERRUPTS). Query it
+	  with `Drivers.Has("radio")`. See ports/zephyr/mcs_port_zephyr_radio.h.
 
 config MICROCS_RAMFS_SIZE
 	int "RAM filesystem size when there is no persistent filesystem"

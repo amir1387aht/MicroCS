@@ -91,9 +91,9 @@
 
 &pdm20 {
 	status = "okay";
-	/* 16 finished 10 ms blocks may wait for the script (driver default 4): Microphone keeps
-	 * running through ~150 ms pauses (mcs_port_zephyr.c, MCS_ZEPHYR_MIC_BLOCKS) */
-	queue-size = <16>;
+	/* finished 10 ms blocks the driver can hold (default 4) before MicroCS's capture thread
+	 * takes them into its ring buffer (mcs_port_zephyr.c): margin for flash writes and BLE */
+	queue-size = <8>;
 };
 
 &wdt31 {

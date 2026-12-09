@@ -32,6 +32,9 @@
 #include <string.h>
 #include "mcs_ble.h"
 #include "mcs_hal.h"
+#if defined(CONFIG_MICROCS_RADIO)
+#include "mcs_port_zephyr_radio.h"
+#endif
 
 #if MCS_ENABLE_BLE
 #define Z_MAX_CONN CONFIG_BT_MAX_CONN
@@ -106,6 +109,9 @@ static int z_enable(void* ctx, int on) {
         return st(rc);
     }
     if (g_on) return 0;
+#if defined(CONFIG_MICROCS_RADIO)
+    if (mcs_zephyr_radio_active()) return MCS_HAL_EBUSY;   /* C# Radio has the radio: Radio.Close() first */
+#endif
     int rc = bt_enable(NULL);                   /* blocks until the controller is ready */
     if (rc && rc != -EALREADY) return st(rc);
 #if defined(CONFIG_BT_SETTINGS)

@@ -1532,16 +1532,33 @@ static int mic_fill(mcs_vm_t* vm, int mic, uint8_t* buf, size_t n, uint32_t time
     }
     return (int)(got & ~(size_t)1);
 }
-NATIVE(mic_read) {
+#ifndef MCS_MIC_READ_MAX
+#define MCS_MIC_READ_MAX 65536        /* samples per Microphone.Read (the array lives on the C# heap) */
+#endif
+NATIVE(mic_read) {      /* any count: read in MCS_HAL_MAX_XFER chunks straight into the array */
     if (argc < 2) { mcs_raise(vm, "ArgumentException", "Microphone: expected at least 2 arguments"); return mcs_null(); }
     INT_ARG(0, mic); INT_ARG(1, count); OPT_INT(2, timeout, 1000);
-    if (count < 0 || (size_t)count * 2 > MCS_HAL_MAX_XFER) return range_fail(vm, "sample count");
+    if (count < 0 || count > MCS_MIC_READ_MAX) return range_fail(vm, "sample count");
     uint8_t buf[MCS_HAL_MAX_XFER];
-    int rc = mic_fill(vm, mic, buf, (size_t)count * 2, (uint32_t)timeout);
-    if (rc < 0) return hal_fail(vm, "Microphone.Read", rc);
-    int got = rc / 2;
-    mcs_value_t a = mcs_new_array(vm, (uint32_t)got);
-    for (int i = 0; i < got; i++) mcs_set_index(a, (uint32_t)i, mcs_int((int16_t)(buf[2 * i] | buf[2 * i + 1] << 8)));
+    mcs_value_t a = mcs_new_array(vm, (uint32_t)count);
+    if (mcs_has_exception(vm) || mcs_is_null(a)) return mcs_null();
+    mcs_push_root(vm, a);
+    int got = 0;
+    while (got < count) {
+        size_t chunk = (size_t)(count - got) > MCS_HAL_MAX_XFER / 2 ? (size_t)(MCS_HAL_MAX_XFER / 2) : (size_t)(count - got);
+        int rc = mic_fill(vm, mic, buf, chunk * 2, got ? 200 : (uint32_t)timeout);
+        if (rc < 0) { mcs_pop_root(vm, 1); return hal_fail(vm, "Microphone.Read", rc); }
+        int n = rc / 2;
+        for (int i = 0; i < n; i++) mcs_set_index(a, (uint32_t)(got + i), mcs_int((int16_t)(buf[2 * i] | buf[2 * i + 1] << 8)));
+        got += n;
+        if ((size_t)n < chunk) break;             /* the stream stopped / timed out */
+    }
+    if (got < count) {                            /* fewer than asked: an array of what arrived */
+        mcs_value_t b = mcs_new_array(vm, (uint32_t)got);
+        for (int i = 0; i < got; i++) mcs_set_index(b, (uint32_t)i, mcs_index(a, (uint32_t)i));
+        a = b;
+    }
+    mcs_pop_root(vm, 1);
     return a;
 }
 NATIVE(mic_read_bytes) {
@@ -1756,6 +1773,13 @@ NATIVE(hal_uid) {
 NATIVE(hal_cpuhz) { return mcs_int((mcs_int_t)HAL()->cpu_hz); }
 NATIVE(hal_dropped) { return mcs_int((mcs_int_t)mcs_hal_dropped_events()); }
 NATIVE(hal_onevent) { INT_ARG(0, n); if (n < 0 || n > 255 - MCS_HAL_EV_USER) return range_fail(vm, "event id"); return set_callback(vm, CB_USER, n, argv[1]); }
+/* Hal.OnEvent(n, fn) for native classes (board drivers: Imu.OnTap ...): the callback lives in
+ * this VM's HAL callback table, so it goes away with the VM like every other one. */
+mcs_value_t mcs_hal_on_user_event(mcs_vm_t* vm, int n, mcs_value_t fn) {
+    if (!ST()) { mcs_raise(vm, "InvalidOperationException", "no HAL on this VM"); return mcs_null(); }
+    if (n < 0 || n > 255 - MCS_HAL_EV_USER) return range_fail(vm, "event id");
+    return set_callback(vm, CB_USER, n, fn);
+}
 NATIVE(hal_post) {       /* raise a user event from C# (handled at the next poll) */
     INT_ARG(0, n); OPT_INT(1, src, 0); OPT_INT(2, val, 0);
     if (n < 0 || n > 255 - MCS_HAL_EV_USER) return range_fail(vm, "event id");

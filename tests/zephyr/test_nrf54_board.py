@@ -256,7 +256,7 @@ def check_xiao_power_and_ext(ov, conf):
     if "/delete-node/ &py25q64;" not in v2 or "jedec-id = [85 20 18];" not in v2:
         fail("xiao_nrf54lm20a-v2.overlay must replace the PY25Q64 with the PY25Q128")
     for need in ("CONFIG_SPI_NOR=y", "CONFIG_FLASH_PAGE_LAYOUT=y", "CONFIG_LSM6DSL=y", "CONFIG_LSM6DSV16X=y",
-                 "CONFIG_MICROCS_HEAP_FROM_FREE_RAM=y"):
+                 "CONFIG_MICROCS_HEAP_FROM_FREE_RAM=y", "CONFIG_MICROCS_RADIO=y"):
         if need not in conf:
             fail(f"XIAO .conf lacks {need}")
     if "- hal_st" not in open(os.path.join(EX, "..", "west-nrf54.yml")).read():
@@ -282,6 +282,8 @@ def main():
             fail(f"{os.path.basename(o)} does not include the common dtsi")
         if "CONFIG_USE_DT_CODE_PARTITION=y" not in open(c).read():
             fail(f"{os.path.basename(c)}: CONFIG_USE_DT_CODE_PARTITION=y missing")
+        if "CONFIG_MICROCS_RADIO=y" not in open(c).read():
+            fail(f"{os.path.basename(c)}: CONFIG_MICROCS_RADIO=y missing (C# Radio)")
     print("test_nrf54_board: " + ("FAILED" if failures else "OK"))
     return 1 if failures else 0
 

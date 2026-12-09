@@ -486,6 +486,9 @@ int mcs_hal_spi_config(mcs_vm_t* vm, int bus, const mcs_spi_cfg_t* cfg);
  * priorities post concurrently - on Cortex-M PRIMASK is used by default).
  * Returns false when the queue is full (the event is counted as dropped). */
 bool mcs_hal_post(int type, int source, int32_t value);
+/* Register fn (null = remove) for user event n on vm - Hal.OnEvent(n, fn) from C: board drivers
+ * post MCS_HAL_EV_USER + n from any thread and their C# callback runs on the VM's thread. */
+mcs_value_t mcs_hal_on_user_event(mcs_vm_t* vm, int n, mcs_value_t fn);
 /* GPIO producers: if true, an encoder consumed this edge; do not enqueue it.
  * Samples both A/B pins immediately, without allocation or VM access. Call in
  * the ISR, not while draining poll_event. ctx is the board's exact HAL context.
