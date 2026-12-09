@@ -26,10 +26,17 @@ requires: Float, Format, Stopwatch
 Imu.Sleep(), Imu.Wake() and Imu.SetPower(accel, gyro): power the IMU down and back while the
 script runs, gyro off on its own, and the first reading after waking.
 
-[imu_tap.cs] Single and double taps
-requires: PWM, Format
-The IMU's tap engine: Imu.Tap(Imu.TapSingle | Imu.TapDouble), queued taps with their direction,
-and a blue / green LED flash for each.
+[imu_tap.cs] Single and double taps (callback)
+requires: PWM, Format, GPIO.IRQ
+min firmware: 2.2.0
+The IMU's tap engine on its INT1 interrupt: Imu.OnTap((type, dir) => ...) runs for every single
+or double tap with its direction - no polling loop - and the RGB LED flashes blue / green.
+
+[imu_stream.cs] Every IMU sample (FIFO stream)
+requires: Float, Format, Stopwatch
+min firmware: 2.2.0
+Imu.StartStream(416) and Imu.ReadSamples(): accelerometer + gyroscope through the chip's FIFO,
+no sample lost while the script pauses; prints the achieved rate and block averages.
 
 [deep_sleep_tap.cs] Deep sleep until tapped
 requires: Power.DeepSleep.Pin
@@ -60,3 +67,36 @@ fade and an endless colour wheel.
 requires: Filesystem, Filesystem.Streams, Stopwatch, Format
 DriveInfo on /ext (the PY25Q64 SPI-NOR flash), then a 1 MB file written and read back in 4 KB
 chunks; only the flash I/O is timed.
+
+[charger_controls.cs] Charger controls and battery %
+requires: Float, Format
+min firmware: 2.2.0
+Charger.BatteryPercent, Enabled (charging on / off), ChargeCurrent, VBusLimit and VBusAvailable on
+the nPM1300.
+
+[pmic_leds.cs] PMIC LEDs
+requires: none
+min firmware: 2.2.0
+The nPM1300's three LED drivers: Pmic.LedMode (error / charging / host) and Pmic.Led(n, on).
+
+[radio_ping.cs] 2.4 GHz radio: ESB sender
+requires: Encoding, Format
+min firmware: 2.2.0
+Radio.Send over Enhanced ShockBurst (nRF24L01+ compatible) with acknowledgements, retransmissions
+and the receiver's acknowledgement payload. Pair it with radio_listen.cs on a second board.
+
+[radio_listen.cs] 2.4 GHz radio: ESB receiver
+requires: Encoding, Format
+min firmware: 2.2.0
+Radio.Receive with automatic acknowledgements in hardware and Radio.SetAckPayload replies.
+
+[radio_scan.cs] 2.4 GHz spectrum scan
+requires: Math, Format
+min firmware: 2.2.0
+Radio.ChannelRssi over 2400 .. 2480 MHz: Wi-Fi and Bluetooth activity as a text bar graph.
+
+[ble_radio_switch.cs] Bluetooth LE and the radio, one at a time
+requires: Ble, Ble.Advertise, Format
+min firmware: 2.2.0
+The same firmware switches between BLE advertising and ESB: Ble.Disable() frees the radio,
+Radio.Close() hands it back.

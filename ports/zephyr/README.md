@@ -124,7 +124,8 @@ west flash          # the on-board SAMD11 CMSIS-DAP debugger over USB; --recover
 | C# | XIAO nRF54LM20A |
 |---|---|
 | console | UART20 via the on-board USB debugger, 115200 |
-| `Microphone.Open(0, 16000)` | the on-board MSM261 PDM microphone on PDM20 (CLK P1.13, DIN P1.14), powered by the nPM1300's LDO1 (switched on before the first capture); 10 ms blocks, `queue-size = <16>` |
+| `Microphone.Open(0, 16000)` | the on-board MSM261 PDM microphone on PDM20 (CLK P1.13, DIN P1.14), powered by the nPM1300's LDO1 (switched on before the first capture); a capture thread keeps the stream running into a 16 KB ring buffer |
+| `Radio.Open(40)` | the nRF54's proprietary 2.4 GHz radio (ESB / raw), one at a time with BLE |
 | `Imu.Accel()`, `Imu.Name` | the on-board IMU on I2C30: LSM6DS3TR-C, or LSM6DSV16X on the late V1 batch and V2 (also on LDO1; probed after it is on) |
 | `Charger.Status` | the nPM1300's charger |
 | `UART.Open(1)` | UART21 = D6 TX / D7 RX |
@@ -168,10 +169,26 @@ LSM6DSV16X): Zephyr's drivers leave the sensor powered down until a rate is set.
 `CONFIG_MICROCS_IMU_AUTOSTART=n` keeps the IMU off until a script uses it. Your own drivers can join
 the System OFF / hibernate sequence with `mcs_zephyr_on_sleep()` (`mcs_port_zephyr.h`).
 
-**Taps.** `Imu.Tap(Imu.TapSingle | Imu.TapDouble)`, then `Imu.ReadTap()` (0, `Imu.TapSingle`,
-`Imu.TapDouble`) and `Imu.TapDirection` ("+Z" ...); optional threshold in g (0.75) and double-tap
-window in ms (500). Needs the LSM6DS3TR-C (the LSM6DSV16X of late boards throws
-NotSupportedException). The accelerometer runs at 416 Hz while taps are on.
+**Taps.** `Imu.Tap(Imu.TapSingle | Imu.TapDouble)` arms the chip's tap engine (LSM6DS3TR-C and LSM6DSV16X);
+optional threshold in g (0.75) and double-tap window in ms (500). INT1 wakes the firmware's IMU thread,
+which classifies the taps (Seeed's scheme) and calls `Imu.OnTap((type, dir) => ...)` on the script's thread
+(keep the script alive with `Hal.Run()`); `Imu.ReadTap()` / `Imu.TapDirection` read the same taps from a
+queue instead. `dir` is +-1 / +-2 / +-3 for X / Y / Z, `Imu.DirectionName(dir)` gives "+X" ... The
+accelerometer runs at 416 Hz (480 Hz on the LSM6DSV16X) while taps are on.
+
+**Sample stream.** `Imu.StartStream(rateHz)` batches every accelerometer + gyroscope sample in the IMU's FIFO;
+the IMU thread moves them into a buffer of `CONFIG_MICROCS_IMU_STREAM_SAMPLES` (512) and
+`Imu.ReadSamples()` returns them in order (6 doubles each). Not together with taps.
+
+**Charger and PMIC.** `Charger.BatteryPercent`, `Charger.Enabled`, `Charger.ChargeCurrent` (mA),
+`Charger.VBusLimit` / `Charger.VBusAvailable` (mA); `Pmic.Led(n, on)`, `Pmic.LedMode(n, Pmic.LedHost /
+LedCharging / LedError)`, `Pmic.Hibernate(ms)`.
+
+**Radio** (`CONFIG_MICROCS_RADIO=y`, nRF54LM20 DK and XIAO): `Radio.Open(channel[, kbps[, Radio.Esb |
+Radio.Raw]])`, `Send` (ESB: true once acknowledged, with retransmissions), `Receive([timeoutMs])`,
+`SetAckPayload`, `AckData`, `Rssi`, `ChannelRssi(ch)`, `Address`, `TxPower`, `Retries`, `RetryDelay`.
+ESB is the nRF24L01+ / nRF Connect SDK `esb` packet format (dynamic payload, CRC-16). Bluetooth LE and
+the radio share the hardware one at a time: `Ble.Disable()`, then `Radio.Open`; `Radio.Close()`, then BLE.
 
 **Two hardware versions.** Seeed ships the board in two versions, and the release has firmware for
 each (`sh tools/build_nrf54_firmware.sh --target xiao_nrf54lm20a | xiao_nrf54lm20a_v2`):

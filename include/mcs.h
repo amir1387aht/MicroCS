@@ -21,9 +21,9 @@ extern "C" {
 #endif
 
 #define MCS_VERSION_MAJOR 2
-#define MCS_VERSION_MINOR 1
-#define MCS_VERSION_PATCH 2
-#define MCS_VERSION_STRING "2.1.2"
+#define MCS_VERSION_MINOR 2
+#define MCS_VERSION_PATCH 0
+#define MCS_VERSION_STRING "2.2.0"
 
 #if MCS_INT64
 typedef int64_t mcs_int_t;

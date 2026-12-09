@@ -79,7 +79,12 @@ board's 8 MB SPI-NOR flash (16 MB on V2), e.g. `new DriveInfo("/ext")` or
 400 KB. Power: `Imu.Sleep()` / `Imu.Wake()` / `Imu.SetPower(accel, gyro)`,
 `Microphone.Close(0)`, `Power.DeepSleep(ms)` (IMU, microphone and flash powered down first),
 `Pmic.Hibernate(ms)` (every rail off, battery only). Taps: `Imu.Tap(Imu.TapSingle | Imu.TapDouble)`
-and `Imu.ReadTap()`; `Power.SetWakePin(Imu.TapPin, true)` wakes a DeepSleep on a tap.
+with `Imu.OnTap((type, dir) => ...)` callbacks (or `Imu.ReadTap()`); `Power.SetWakePin(Imu.TapPin,
+true)` wakes a DeepSleep on a tap. `Imu.StartStream(hz)` / `Imu.ReadSamples()` deliver every sample
+through the IMU's FIFO. Charger: `Charger.BatteryPercent`, `Enabled`, `ChargeCurrent`, `VBusLimit`;
+`Pmic.Led(n, on)`. The proprietary 2.4 GHz radio: `Radio.Open(40)`, `Radio.Send(data)` /
+`Radio.Receive(ms)` (Enhanced ShockBurst, nRF24L01+ compatible), one at a time with Bluetooth LE
+(`Ble.Disable()` / `Radio.Close()`).
 
 On the nRF54LM20 DK: `new Pin("LED0", GPIO.Output)` (P1.22; `"LED0"`..`"LED3"` and
 `"SW0"`..`"SW3"` come from the board's `led0`.. / `sw0`.. aliases on every Zephyr board).

@@ -3,8 +3,8 @@
 // RMS of the next `samples` samples with the DC offset removed, 0..32767; Microphone.Open's
 // fourth argument is the gain, -20..20 dB in 0.5 dB steps (ArgumentOutOfRangeException outside).
 // Speak, clap or tap the board; Stop to end. The gain steps down every 3 seconds.
-// Audio arrives in 10 ms blocks: Microphone.Read(0, 160) returns 10 ms at 16 kHz as soon as it
-// is captured. The meter averages 100 ms per line only to keep the console readable.
+// The firmware captures on its own thread in 10 ms blocks; the meter averages 100 ms per line only
+// to keep the console readable. No audio at all from the PDM driver throws TimeoutException.
 if (!Hal.Has("Microphone")) { Console.WriteLine("no microphone in this firmware"); return; }
 
 int rate = 16000;
@@ -16,7 +16,8 @@ while (true) {
     int gain = gains[round % gains.Length];
     round++;
     Microphone.Open(0, rate, 1, gain);
-    Microphone.Level(0, 480);                  // drop 30 ms: the microphone's start-up
+    try { Microphone.Level(0, 480); }          // drop 30 ms: the microphone's start-up
+    catch (TimeoutException) { Console.WriteLine("no audio from the PDM driver (run mic_raw.cs)"); Microphone.Close(0); return; }
     Console.WriteLine($"--- gain {gain} dB");
     for (int i = 0; i < 30; i++) {
         int level = Microphone.Level(0, window);

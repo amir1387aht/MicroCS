@@ -2,6 +2,46 @@
 
 All notable changes. Versions follow `MCS_VERSION_*` in `include/mcs.h`.
 
+## 2.2.0 — nRF54L proprietary radio, IMU interrupts and streams, charger controls
+
+* **`Radio`** (Zephyr, Nordic SoCs, `CONFIG_MICROCS_RADIO=y` - on in the nRF54LM20 DK and XIAO nRF54LM20A builds):
+  the SoC radio in Nordic's own 2.4 GHz modes, 1 / 2 Mbit/s (4 Mbit/s on nRF54L, 250 kbit/s where the chip has
+  it), no nRF Connect SDK needed. `Radio.Esb`: Enhanced ShockBurst with dynamic payloads, the packet format of
+  the nRF24L01+ and of the SDK's `esb` library (address byte order, bit order, CRC-16 as the SDK) -
+  `Radio.Send` waits for the acknowledgement and retransmits (`Retries` 3, `RetryDelay` 600 us), the receiver
+  acknowledges in hardware 130 us after the packet whatever the script does, drops retransmitted duplicates and
+  carries up to 32 bytes of `SetAckPayload` back (`AckData`). `Radio.Raw`: plain packets up to 252 bytes.
+  Also `Receive([timeoutMs])` with a queue, `StartListening` / `StopListening`, `Rssi`, `ChannelRssi`,
+  `Channel`, `Bitrate`, `TxPower`, `Address`, `Crc`, `Attempts`, `Dropped`.
+  **Same firmware as Bluetooth LE**, one at a time: `Ble.Disable()` frees the radio, `Radio.Close()` hands it
+  back (`Radio.Open` throws while BLE is on, `Ble.Enable` while the radio is open). The radio interrupt is
+  connected at run time (`DYNAMIC_INTERRUPTS`; Zephyr's controller with `BT_CTLR_DYNAMIC_INTERRUPTS` +
+  `DYNAMIC_DIRECT_INTERRUPTS`, selected by the option). Templates `radio_ping.cs`, `radio_listen.cs`,
+  `radio_scan.cs`, `ble_radio_switch.cs`.
+* **IMU taps rebuilt as in Seeed's XIAO samples** (the 2.1.2 version mis-classified taps): the chip's INT1 line
+  wakes a dedicated IMU thread (a work queue above every preemptible thread, so a busy C# loop never delays
+  it), which reads TAP_SRC at once and classifies with the INT1 timestamps - SINGLE_TAP *or* TAP_IA counts
+  (TAP_IA alone missed taps), a detection within 90 ms of the previous one is the same tap ringing on (it was
+  reported as a double), a held single tap is reported 50 ms after its window. A 250 ms safety read covers a
+  missed edge. **`Imu.OnTap((type, dir) => ...)`** runs the C# callback on the script's thread like a GPIO
+  interrupt (`Hal.Run()`), no polling loop; `Imu.DirectionName(dir)`. `Imu.ReadTap()` still works.
+* **Taps on the LSM6DSV16X** (late V1 / V2 boards): its hardware tap engine (per-axis thresholds,
+  `FUNCTIONS_ENABLE`), accelerometer at 480 Hz while taps are on.
+* **`Imu.StartStream(rateHz)` / `Imu.ReadSamples()`**: every sample, no gaps, through the chip's FIFO (both parts)
+  emptied by the IMU thread into a buffer (`CONFIG_MICROCS_IMU_STREAM_SAMPLES`, 512); `StreamAvailable`,
+  `StreamDropped`, `StreamRate`, `StreamTime`. Template `imu_stream.cs`.
+* **Charger**: `Charger.BatteryPercent` (voltage estimate on a LiPo curve), `Enabled` (charging on / off, clears an
+  error), `ChargeCurrent` (32 .. 800 mA), `VBusLimit` (100 .. 1500 mA), `VBusAvailable` (what the USB port
+  offers). **`Pmic.Led(n, on)` / `Pmic.LedMode(n, mode)` / `Pmic.GetLedMode(n)`** for the nPM1300's LED drivers.
+  Templates `charger_controls.cs`, `pmic_leds.cs`.
+* **Microphone on Zephyr: a capture thread**, as Seeed's `mic.c` - it takes every PDM block into a ring buffer
+  (`MCS_ZEPHYR_MIC_RING`, 16 KB) and returns it to the driver at once, so the stream never stalls whatever the
+  script does; power-up as Seeed's (rail on, 100 ms), PDM clock 1.0 .. 3.5 MHz. A stream that delivers no audio
+  at all now throws `TimeoutException` instead of returning silence (all-zero levels).
+* `Microphone.Read(mic, count)` takes any count (up to 65536 samples) - one call was limited to 128, and the
+  documented `Read(0, 160)` threw. `mic_raw.cs` failed CI on 2.1.2 for that reason.
+* `mcs_hal_on_user_event(vm, n, fn)`: C drivers register a C# callback for user event n (`Hal.OnEvent` from C).
+
 ## 2.1.2 — XIAO nRF54LM20A: low-latency microphone, faster IMU, RGB LED
 
 * Power control, everything to its lowest state:

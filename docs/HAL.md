@@ -214,7 +214,8 @@ Microphone.Close(0);
 ```
 
 `Read` / `ReadBytes` / `Level` take an optional timeout (ms, default 1000) for the first block and
-return fewer samples if the stream stops. Reading a closed microphone throws `IOException`;
+return fewer samples if the stream stops. `Read` takes any count (up to 65536 samples), `ReadBytes`
+at most 256 bytes per call. A stream that never delivers audio throws `TimeoutException`. Reading a closed microphone throws `IOException`;
 bad rates (1000..96000), channel counts or microphone numbers throw `ArgumentOutOfRangeException`.
 Zephyr: the DMIC API on the devicetree alias `mcs-mic0` (or `dmic0`, `dmic20`, node `pdm20`),
 `CONFIG_AUDIO_DMIC=y` ([ports/zephyr](../ports/zephyr/README.md)); the Seeed XIAO nRF54LM20A has one
