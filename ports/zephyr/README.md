@@ -124,20 +124,34 @@ west flash          # the on-board SAMD11 CMSIS-DAP debugger over USB; --recover
 | C# | XIAO nRF54LM20A |
 |---|---|
 | console | UART20 via the on-board USB debugger, 115200 |
-| `Microphone.Open(0, 16000)` | the on-board MSM261 PDM microphone on PDM20 (CLK P1.13, DIN P1.14), powered by the nPM1300's LDO1 |
+| `Microphone.Open(0, 16000)` | the on-board MSM261 PDM microphone on PDM20 (CLK P1.13, DIN P1.14), powered by the nPM1300's LDO1 (switched on before the first capture) |
+| `Imu.Accel()`, `Imu.Name` | the on-board IMU on I2C30: LSM6DS3TR-C, or LSM6DSV16X on the late V1 batch and V2 (also on LDO1; probed after it is on) |
+| `Charger.Status` | the nPM1300's charger |
 | `UART.Open(1)` | UART21 = D6 TX / D7 RX |
-| `I2C.Open(0)` / `I2C.Open(1)` | I2C22 = D4 SDA / D5 SCL; I2C30 = the on-board LSM6DS3TR-C IMU (0x6A) |
+| `I2C.Open(0)` / `I2C.Open(1)` | I2C22 = D4 SDA / D5 SCL; I2C30 = the on-board IMU (0x6A) |
 | SPI bus 0 | SPI23 = D8 SCK / D9 MISO / D10 MOSI |
 | `ADC.Read(0..7)` | AIN0..AIN7, 0..3.6 V |
 | `PWM.Set(0..2)`, `"LED0".."LED2"` | the RGB LED (blue, red, green; active low) |
 | `"SW0"` | the user button (P0.09, active low) |
 | `Ble` | `"-DEXTRA_CONF_FILE=overlay-ble.conf;overlay-ble-passkey.conf"` |
-| files | the DK's layout: firmware 1024 KB, LittleFS 996 KB at 0x100000, BLE settings 16 KB |
+| files `/` | internal RRAM, the DK's layout: firmware 1024 KB, LittleFS 996 KB at 0x100000, BLE settings 16 KB (= 2036 KB) |
+| files `/ext` | LittleFS on the external SPI-NOR flash on SPI00: 8 MB PY25Q64 (V1), 16 MB PY25Q128 (V2) |
+| C# heap | the RAM the image leaves free, up to 400 KB (`CONFIG_MICROCS_HEAP_FROM_FREE_RAM`) |
 
 Plain C# from Studio: `Microphone.Open(0, 16000); Console.WriteLine(Microphone.Level(0, 1000));`
 (template *PDM microphone level meter*). The layout uses the 2036 KB of RRAM Zephyr's devicetree
 gives the nRF54LM20A; Seeed's product page quotes 1.5 MB - if a board shows less, report it. The
 IMU and the microphone are only on the *Sense* boards; the same firmware runs on both.
+
+**IMU and microphone power.** Both run from the nPM1300's LDO1, which sits behind the bit-banged
+PMIC I2C. Zephyr's board files switch it on from the regulator driver at boot - after the IMU's
+own init (sensors at init priority 90, the nPM1300 regulators at 91/92), and racing that bus - so
+the IMU could fail to probe (`no Imu driver in this firmware`) and the microphone could stay
+unpowered (level 0). The board overlay keeps LDO1 off at boot and marks both IMU nodes
+`zephyr,deferred-init`; MicroCS switches the rail on (aliases `mcs-imu-power` / `mcs-mic-power`),
+waits 20 ms (100 ms before the first capture), and initializes `imu0` and then `mcs-imu1`, keeping
+the chip that answers. The first `Imu` reading sets +-4 g / +-500 dps at 104 Hz (120 Hz on the
+LSM6DSV16X): Zephyr's drivers leave the sensor powered down until a rate is set.
 
 **Two hardware versions.** Seeed ships the board in two versions, and the release has firmware for
 each (`sh tools/build_nrf54_firmware.sh --target xiao_nrf54lm20a | xiao_nrf54lm20a_v2`):
@@ -230,7 +244,8 @@ QSPI API; use the flash API from C).
 | `CONFIG_MICROCS_PORT` | y | this board port |
 | `CONFIG_MICROCS_PROFILE_*` | AUTO | configuration from `CONFIG_SRAM_SIZE` / `CONFIG_FLASH_SIZE` (`MCS_PROFILE` in `mcs_user_config.h` wins) |
 | `CONFIG_MICROCS_USER_CONFIG_FILE` | "" | project config header; empty = `mcs_user_config.h` in the application folder, its `include/` or `src/` (if present); `NONE` = none |
-| `CONFIG_MICROCS_HEAP_SIZE` | 96 / 64 / 40 KB | C# heap of the example (by RAM size) |
+| `CONFIG_MICROCS_HEAP_SIZE` | 96 / 64 / 40 KB | C# heap of the example (by RAM size); the cap with `CONFIG_MICROCS_HEAP_FROM_FREE_RAM` |
+| `CONFIG_MICROCS_HEAP_FROM_FREE_RAM` | n | the C# heap is the RAM the image leaves free (malloc arena), acquired at start; `CONFIG_MICROCS_HEAP_NATIVE_RESERVE` (16 KB) stays for other `malloc` users |
 | `CONFIG_MICROCS_FS` | y with LittleFS | LittleFS on `storage_partition` |
 | `CONFIG_MICROCS_YAFFS2` | n | YAFFS2 on `storage_partition` instead (`overlay-yaffs2.conf`) |
 | `CONFIG_MICROCS_RAMFS_SIZE` | 16 KB | RAM filesystem when there is no partition |

@@ -114,9 +114,12 @@ def check_layout(texts, name):
 
 
 def partitions(text):
-    """{label: (start, size)} of the partitions defined in a devicetree fragment."""
+    """{label: (start, size)} of the RRAM partitions defined in a devicetree fragment
+    (ext_* partitions live on the external SPI flash: ext_partitions())."""
     parts = {}
     for m in re.finditer(r"(\w+):\s*partition@([0-9a-fA-F]+)\s*\{(.*?)\};", strip(text), re.S):
+        if m.group(1).startswith("ext_"):
+            continue
         reg = re.search(r"reg\s*=\s*<\s*(0x[0-9a-fA-F]+|\d+)\s+DT_SIZE_K\((\d+)\)\s*>", m.group(3))
         if not reg:
             fail(f"partition {m.group(1)}: reg not understood")
@@ -212,7 +215,53 @@ def check_xiao(dk_parts):
     for need in ("CONFIG_AUDIO_DMIC=y", "CONFIG_REGULATOR=y", "CONFIG_USE_DT_CODE_PARTITION=y"):
         if need not in conf:
             fail(f"XIAO .conf lacks {need}")
+    check_xiao_power_and_ext(ov, conf)
     print("XIAO nRF54LM20A: microphone on PDM20, layout shared with the DK")
+
+
+def ext_partitions(text):
+    """{label: (start, size)} of the ext_* (external SPI flash) partitions: fixed-partitions,
+    hex sizes."""
+    parts = {}
+    for m in re.finditer(r"(ext_\w+):\s*partition@([0-9a-fA-F]+)\s*\{(.*?)\};", strip(text), re.S):
+        reg = re.search(r"reg\s*=\s*<\s*(0x[0-9a-fA-F]+|\d+)\s+(0x[0-9a-fA-F]+|\d+)\s*>", m.group(3))
+        if not reg or int(reg.group(1), 0) != int(m.group(2), 16):
+            fail(f"partition {m.group(1)}: reg / unit address not understood")
+            continue
+        parts[m.group(1)] = (int(reg.group(1), 0), int(reg.group(2), 0))
+    return parts
+
+
+def check_xiao_power_and_ext(ov, conf):
+    """IMU / microphone supply switched by MicroCS (not at boot), deferred IMU probes for both
+    parts the board ships with, and "/ext" on the whole external flash (8 MB V1, 16 MB V2)."""
+    s = strip(ov)
+    for need in ("mcs-imu-power = &imu_vdd;", "mcs-mic-power = &dmic_vdd;", "mcs-imu1 = &lsm6dsv16x;"):
+        if need not in s:
+            fail(f"XIAO overlay lacks {need}")
+    if not re.search(r"&dmic_vdd\s*\{[^}]*/delete-property/\s*regulator-boot-on;", s):
+        fail("XIAO overlay: LDO1 must not be switched at boot (MicroCS enables it before the IMU probe)")
+    if not re.search(r"&lsm6ds3tr_c\s*\{[^}]*zephyr,deferred-init;", s):
+        fail("XIAO overlay: lsm6ds3tr_c must be zephyr,deferred-init (probed after LDO1)")
+    if not re.search(r"lsm6dsv16x@6a\s*\{[^}]*st,lsm6dsv16x[^}]*zephyr,deferred-init;", s):
+        fail("XIAO overlay: the lsm6dsv16x@6a node must be deferred too")
+    if not re.search(r"&py25q64\s*\{[^{}]*status\s*=\s*\"okay\"", s):
+        fail("XIAO overlay must enable py25q64")
+    for name, text, size in (("V1", ov, 8 << 20),
+                             ("V2", open(os.path.join(EX, "xiao_nrf54lm20a-v2.overlay")).read(), 16 << 20)):
+        part = ext_partitions(text).get("ext_storage_partition")
+        if part != (0, size):
+            fail(f"XIAO {name}: ext_storage_partition {part} must cover the whole {size >> 20} MB flash")
+    v2 = strip(open(os.path.join(EX, "xiao_nrf54lm20a-v2.overlay")).read())
+    if "/delete-node/ &py25q64;" not in v2 or "jedec-id = [85 20 18];" not in v2:
+        fail("xiao_nrf54lm20a-v2.overlay must replace the PY25Q64 with the PY25Q128")
+    for need in ("CONFIG_SPI_NOR=y", "CONFIG_FLASH_PAGE_LAYOUT=y", "CONFIG_LSM6DSL=y", "CONFIG_LSM6DSV16X=y",
+                 "CONFIG_MICROCS_HEAP_FROM_FREE_RAM=y"):
+        if need not in conf:
+            fail(f"XIAO .conf lacks {need}")
+    if "- hal_st" not in open(os.path.join(EX, "..", "west-nrf54.yml")).read():
+        fail("ports/zephyr/west-nrf54.yml must fetch hal_st (LSM6DSV16X driver)")
+    print("XIAO nRF54LM20A: LDO1 switched by MicroCS, deferred IMU probes, /ext on the SPI flash")
 
 
 def main():

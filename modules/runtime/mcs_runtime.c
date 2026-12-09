@@ -319,7 +319,13 @@ int mcs_runtime_start(mcs_runtime_t* rt, const mcs_runtime_cfg_t* cfg) {
         mcs_ramfs_init(&rt->ramfs, cfg->ramfs_size, NULL, NULL);
         e = mcs_vfs_mount(&rt->vfs, "/", &mcs_ramfs_ops, &rt->ramfs, 0);
     }
-    if (e == 0) vfs = &rt->vfs;
+    if (e == 0) {
+        vfs = &rt->vfs;
+        for (uint8_t i = 0; i < cfg->mount_count && cfg->mounts; i++) {
+            const mcs_runtime_mount_t* m = &cfg->mounts[i];
+            if (m->prefix && m->ops) (void)mcs_vfs_mount(&rt->vfs, m->prefix, m->ops, m->ctx, 0);
+        }
+    }
 #endif
     rt->shell.vfs = vfs;
     if (rt_attach_vm(rt)) {

@@ -5,8 +5,9 @@
  *
  *   0x000000  boot_partition       96 KB  MCUboot, serial recovery on USB (CDC ACM)
  *   0x018000  slot0_partition     928 KB  MicroCS (signed image, 2 KB MCUboot header)
- *   0x100000  storage_partition   996 KB  LittleFS - same place as on V1 and the DK
+ *   0x100000  storage_partition   996 KB  LittleFS "/" - same place as on V1 and the DK
  *   0x1F9000  settings_partition   16 KB  BLE bonds (ZMS)
+ *   SPI00     PY25Q128           16 MB    LittleFS "/ext" (V1: the 8 MB PY25Q64)
  *
  * MCUboot carries a USB stack, hence 96 KB instead of the DK's 62 KB. Single-slot MCUboot:
  * updates are written over slot 0 by serial recovery (the Web Flasher, mcumgr), never by the
@@ -32,5 +33,41 @@
 / {
 	chosen {
 		zephyr,code-partition = &slot0_partition;
+	};
+};
+
+/* External flash: V2 carries the 128 Mbit PY25Q128HA where V1 has the PY25Q64 (Seeed's V2
+ * board revision describes it the same way); "/ext" moves onto it, 16 MB. */
+/delete-node/ &py25q64;
+
+&spi00 {
+	py25q128: py25q128ha@0 {
+		compatible = "jedec,spi-nor";
+		status = "okay";
+		reg = <0>;
+		spi-max-frequency = <133000000>;
+		jedec-id = [85 20 18];
+		sfdp-bfp = [e5 20 f9 ff ff ff ff 07 44 eb 08 6b 08 3b 80 bb
+			    fe ff ff ff ff ff 00 ff ff ff 44 eb 0c 20 0f 52
+			    10 d8 00 81];
+		size = <134217728>;
+		has-dpd;
+		t-enter-dpd = <3000>;
+		t-exit-dpd = <30000>;
+		requires-ulbpr;
+		use-fast-read;
+		hold-gpios = <&gpio2 0 GPIO_ACTIVE_LOW>;
+		wp-gpios = <&gpio2 3 GPIO_ACTIVE_LOW>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			ext_storage_partition: partition@0 {
+				label = "ext-storage";
+				reg = <0x0 0x1000000>;
+			};
+		};
 	};
 };

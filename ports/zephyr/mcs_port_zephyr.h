@@ -83,6 +83,12 @@ void mcs_zephyr_delay(void* ud, uint32_t ms);
 #ifndef MCS_ZEPHYR_FS_MOUNT
 #define MCS_ZEPHYR_FS_MOUNT "/lfs"
 #endif
+#ifndef MCS_ZEPHYR_FS_MOUNT_EXT
+#define MCS_ZEPHYR_FS_MOUNT_EXT "/lfsx"      /* Zephyr mount point of ext_storage_partition */
+#endif
+#ifndef MCS_ZEPHYR_FS_EXT_PREFIX
+#define MCS_ZEPHYR_FS_EXT_PREFIX "/ext"      /* where C# sees it */
+#endif
 /* A Zephyr mount point as a MicroCS filesystem: pass &mcs_zephyr_fs_ops and the
  * mcs_zephyr_fs_t as mcs_runtime_cfg_t.fs_ops / fs_ctx. */
 typedef struct { char root[32]; const char* format; } mcs_zephyr_fs_t;
@@ -90,6 +96,11 @@ extern const mcs_vfs_ops_t mcs_zephyr_fs_ops;
 /* Mount LittleFS on `storage_partition` at MCS_ZEPHYR_FS_MOUNT (formats it the
  * first time; reuses an fstab automount) and wrap it. 0 or MCS_VFS_E*. */
 int mcs_zephyr_fs_mount(mcs_zephyr_fs_t* fs);
+/* A second LittleFS on `ext_storage_partition` (an external SPI / QSPI flash - XIAO
+ * nRF54LM20A: the 8 MB PY25Q64) at MCS_ZEPHYR_FS_MOUNT_EXT, formatted on first use. The
+ * example firmware mounts it in the C# file system at MCS_ZEPHYR_FS_EXT_PREFIX ("/ext").
+ * MCS_VFS_ENOENT when the board has no such partition or the chip does not answer. */
+int mcs_zephyr_fs_mount_ext(mcs_zephyr_fs_t* fs);
 /* Wrap a filesystem that is already mounted, e.g. "/SD:" (FAT) - format is
  * the name `df` / DriveInfo report ("fat", "littlefs" ...). */
 int mcs_zephyr_fs_init(mcs_zephyr_fs_t* fs, const char* mount_point, const char* format);

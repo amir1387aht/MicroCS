@@ -68,12 +68,15 @@ Open the board's serial port at 115200 baud (nRF52840 DK: the J-Link VCOM) or
 On the Seeed XIAO nRF54LM20A: `west build -b xiao_nrf54lm20a/nrf54lm20a/cpuapp microcs/ports/zephyr/example`,
 then `Microphone.Open(0, 16000); Console.WriteLine(Microphone.Level(0, 1000));` reads its on-board
 PDM microphone (pass a gain in dB as a 4th argument, -20..20). Its on-board nPM1300 charger and
-LSM6DS3TR-C IMU are MicroCS drivers, not part of the portable HAL: `Charger.Status`,
+IMU (LSM6DS3TR-C, or LSM6DSV16X on later boards) are MicroCS drivers, not part of the portable HAL: `Charger.Status`,
 `Charger.BatteryVoltage` (`CONFIG_MICROCS_NPM1300_CHARGER=y`, on by default in the example's board
-config) and `Imu.Accel()`, `Imu.Gyro()`, `Imu.Configure(...)` (`CONFIG_MICROCS_IMU=y`) - check
+config) and `Imu.Accel()`, `Imu.Gyro()`, `Imu.Configure(...)`, `Imu.Name` (`CONFIG_MICROCS_IMU=y`) - check
 `Drivers.Has("charger")` / `Drivers.Has("imu")` first, since a build without the option or the
-devicetree node registers neither. Files: 996 KB of RRAM; for the board's 8 MB SPI-NOR flash add
-`-DEXTRA_DTC_OVERLAY_FILE=xiao_nrf54lm20a-extflash.overlay -DEXTRA_CONF_FILE=xiao_nrf54lm20a-extflash.conf`.
+devicetree node registers neither. The firmware switches the IMU and microphone supply (LDO1) on
+itself before using them. Files: `/` is the 996 KB of RRAM after the 1024 KB firmware, `/ext` the
+board's 8 MB SPI-NOR flash (16 MB on V2), e.g. `new DriveInfo("/ext")` or
+`File.WriteAllText("/ext/log.txt", ...)`. The C# heap takes the RAM the image leaves free, up to
+400 KB.
 
 On the nRF54LM20 DK: `new Pin("LED0", GPIO.Output)` (P1.22; `"LED0"`..`"LED3"` and
 `"SW0"`..`"SW3"` come from the board's `led0`.. / `sw0`.. aliases on every Zephyr board).

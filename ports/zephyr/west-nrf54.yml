@@ -25,6 +25,8 @@ manifest:
           - cmsis
           - cmsis_6
           - hal_nordic
+          # the LSM6DSV16X IMU driver of the XIAO nRF54LM20A (late V1 batch, V2) uses ST's stmemsc
+          - hal_st
           - littlefs
           # Bluetooth LE (overlay-ble.conf): BT_ECC / BT_CRYPTO use PSA crypto - Mbed TLS 4.x
           # in Zephyr 4.4+, whose crypto lives in tf-psa-crypto

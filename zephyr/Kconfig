@@ -76,6 +76,24 @@ config MICROCS_HEAP_SIZE
 	  Size of the static buffer the example application gives the VM.
 	  Your own application may ignore it and pass any buffer.
 
+config MICROCS_HEAP_FROM_FREE_RAM
+	bool "C# heap from the free RAM (example application)"
+	help
+	  Instead of a static MICROCS_HEAP_SIZE buffer, the example application gives the VM the
+	  RAM nothing else uses - the C library's malloc arena, which by default is every byte the
+	  image leaves free (CONFIG_COMMON_LIBC_MALLOC_ARENA_SIZE=-1) - capped at
+	  MICROCS_HEAP_SIZE and acquired at start, so `Memory` reports the real size. The image
+	  always links, however much Bluetooth, threads and drivers take. Needs
+	  MCS_ENABLE_POOL_REGIONS and MCS_ENABLE_MALLOC (on in the default profiles).
+
+config MICROCS_HEAP_NATIVE_RESERVE
+	int "Free RAM left to other malloc users"
+	depends on MICROCS_HEAP_FROM_FREE_RAM
+	default 16384
+	help
+	  Bytes of the malloc arena MICROCS_HEAP_FROM_FREE_RAM leaves free for C code that calls
+	  malloc() itself (MicroCS's own native objects use the system heap, k_malloc).
+
 config MICROCS_FS
 	bool "Persistent files (LittleFS on the storage partition)"
 	default y if FILE_SYSTEM_LITTLEFS
@@ -183,8 +201,9 @@ config MICROCS_IMU
 	depends on SENSOR
 	help
 	  Adds ports/zephyr/mcs_port_zephyr_imu.c: a C# `Imu` class (Accel, Gyro, Read, Temperature,
-	  Configure) on the devicetree alias `imu0` (Seeed Studio XIAO nRF54LM20A: already there,
-	  the on-board LSM6DS3TR-C). Works with any Zephyr sensor driver that reports
+	  Configure, Name) on the devicetree alias `imu0`, or `mcs-imu1` when that one does not
+	  answer (Seeed Studio XIAO nRF54LM20A: the LSM6DS3TR-C or LSM6DSV16X; its supply, alias
+	  `mcs-imu-power`, is switched on first and `zephyr,deferred-init` nodes probed after it). Works with any Zephyr sensor driver that reports
 	  SENSOR_CHAN_ACCEL_XYZ / SENSOR_CHAN_GYRO_XYZ, not only LSM6DSx. Registered as a MicroCS
 	  driver, not part of the portable HAL or the fixed capability vocabulary: query
 	  `Drivers.Has("imu")` (`Hal.Has("Imu")` is also true). See ports/zephyr/mcs_port_zephyr_imu.h.

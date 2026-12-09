@@ -29,6 +29,14 @@
 extern "C" {
 #endif
 
+/* An extra filesystem next to "/" (mcs_runtime_cfg_t.mounts), e.g. an external flash chip at
+ * "/ext". Mounted before the boot scripts run; one that fails to mount is skipped. */
+typedef struct {
+    const char* prefix;         /* absolute path, e.g. "/ext" */
+    const mcs_vfs_ops_t* ops;
+    void* ctx;
+} mcs_runtime_mount_t;
+
 typedef enum {
     MCS_RUNTIME_REPL = 0,       /* interactive C# prompt (humans on a terminal) */
     MCS_RUNTIME_SHELL = 1,      /* machine protocol (mcs_remote.py, IDE plug-ins) */
@@ -97,12 +105,16 @@ typedef struct {
      * by the firmware; no other task may run lv_timer_handler. Default:
      * MCS_LVGL_ASYNC (on with threads + MCS_LVGL_AUTO_HANDLER). */
     bool async_lvgl;
+    /* more filesystems next to "/" (needs fs_ops or ramfs_size for "/"); array and contexts
+     * must outlive the runtime */
+    const mcs_runtime_mount_t* mounts;
+    uint8_t mount_count;
 } mcs_runtime_cfg_t;
 
 /* never ask for the application task where the build cannot have it (start would fail) */
 #define MCS_RUNTIME_ASYNC_LVGL (MCS_LVGL_ASYNC && MCS_ENABLE_THREADS && MCS_ENABLE_LVGL)
 #define MCS_RUNTIME_DEFAULTS { NULL, 0, NULL, NULL, 0, { NULL, NULL, NULL }, NULL, NULL, NULL, \
-    true, MCS_RUNTIME_REPL, NULL, NULL, 0, true, NULL, NULL, NULL, 0, 0, 0, 0, NULL, 0, 0, NULL, NULL, MCS_RUNTIME_HEAP_POLICY, MCS_RUNTIME_ASYNC_LVGL }
+    true, MCS_RUNTIME_REPL, NULL, NULL, 0, true, NULL, NULL, NULL, 0, 0, 0, 0, NULL, 0, 0, NULL, NULL, MCS_RUNTIME_HEAP_POLICY, MCS_RUNTIME_ASYNC_LVGL, NULL, 0 }
 
 typedef struct {
     mcs_runtime_cfg_t cfg;

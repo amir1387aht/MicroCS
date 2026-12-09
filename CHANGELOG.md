@@ -2,6 +2,42 @@
 
 All notable changes. Versions follow `MCS_VERSION_*` in `include/mcs.h`.
 
+## 2.1.1 — Seeed XIAO nRF54LM20A fixes
+
+### IMU and microphone
+
+* The IMU and the PDM microphone share the nPM1300's LDO1. The board files switch it on from the regulator
+  driver at boot, which races the bit-banged PMIC I2C and runs after the IMU's own init (sensors at init
+  priority 90, the nPM1300 regulators at 91/92): the IMU probe failed (`no Imu driver in this firmware`)
+  or the rail stayed off (all-zero microphone). LDO1 is no longer switched at boot; MicroCS enables it
+  (aliases `mcs-imu-power` / `mcs-mic-power`), waits, and then initializes the IMU nodes, which are now
+  `zephyr,deferred-init` - the same order Seeed's own samples use.
+* All-zero IMU readings: Zephyr's LSM6DSL driver (ODR "selected at runtime") leaves the sensor powered down
+  after init. The first `Imu` call now sets +-4 g / +-500 dps at 104 Hz (120 Hz on the LSM6DSV16X) unless
+  a script called `Imu.Configure`.
+* Both IMU parts the board ships with: LSM6DS3TR-C, or the LSM6DSV16X of the late V1 batch and V2 (alias
+  `mcs-imu1`, probed when `imu0` does not answer; `hal_st` added to `ports/zephyr/west-nrf54.yml`).
+  New `Imu.Name`: the chip that answered.
+* `Imu.Configure` passed the range as given to Zephyr's FULL_SCALE attribute, which is in m/s^2 / rad/s: `4` g
+  became 0.4 g and `500` dps 28 600 dps, so every range was rejected. It now converts g and dps.
+
+### Files and memory
+
+* `/ext`: LittleFS on the external SPI-NOR flash (8 MB PY25Q64 on V1, 16 MB PY25Q128 on V2), mounted next to
+  `/` (internal RRAM, unchanged: 1024 KB firmware + 996 KB files + 16 KB BLE settings = the 2036 KB RRAM).
+  New `mcs_runtime_cfg_t.mounts` / `mount_count` (extra filesystems mounted before the boot scripts) and
+  `mcs_zephyr_fs_mount_ext()` (`ext_storage_partition`). `xiao_nrf54lm20a-extflash.overlay` / `.conf`
+  (files on the SPI flash instead of RRAM) are gone - `/ext` replaces them.
+* C# heap: up to 400 KB (was 192 KB) with the new `CONFIG_MICROCS_HEAP_FROM_FREE_RAM`: the example takes the
+  RAM the image leaves free (the C library's malloc arena) at start, capped at `CONFIG_MICROCS_HEAP_SIZE`,
+  leaving `CONFIG_MICROCS_HEAP_NATIVE_RESERVE` (16 KB) - the image always links, and `Memory` shows the real size.
+
+### Examples
+
+* XIAO templates: `imu_tilt.cs` and the level meter `mic_gain.cs` run in a loop; `imu_configure.cs` handles both
+  IMU rate ladders; `ext_flash_info.cs` uses `/ext` and writes, reads back and verifies 1 MB in 4 KB chunks
+  (its 64 KB `byte[]` needed 512 KB of heap: every array element is one 8-byte value).
+
 ## 2.1.0 — LVGL on its own task, LVGL fixes, nRF54LM20A
 
 ### CI fixes

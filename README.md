@@ -10,7 +10,7 @@
 [![CI](https://github.com/amir1387aht/MicroCS/actions/workflows/ci.yml/badge.svg)](https://github.com/amir1387aht/MicroCS/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-8b5cf6?style=flat-square)](LICENSE)
 [![C99](https://img.shields.io/badge/C-C99%20·%20zero%20deps-06b6d4?style=flat-square&logo=c)](docs/PORTING.md)
-[![Version on main](https://img.shields.io/badge/main-2.1.0-8b5cf6?style=flat-square)](https://github.com/amir1387aht/MicroCS/releases/latest)
+[![Version on main](https://img.shields.io/badge/main-2.1.1-8b5cf6?style=flat-square)](https://github.com/amir1387aht/MicroCS/releases/latest)
 [![Tests](https://img.shields.io/badge/tests-script%20·%20unit%20·%20protocol%20·%20network-22c55e?style=flat-square)](docs/TESTING.md)
 [![.NET parity](https://img.shields.io/badge/.NET%208-selected%20tests%20match-512bd4?style=flat-square&logo=dotnet)](tools/verify_dotnet.sh)
 [![Ports](https://img.shields.io/badge/ports-STM32%20·%20ESP32%20·%20RP2040%2FRP2350%20·%20Zephyr%20·%20Arduino-f59e0b?style=flat-square)](docs/PORTING.md)
@@ -264,7 +264,7 @@ int main(void) {
 Flash it, open a serial terminal and type C#:
 
 ```text
-MicroCS 2.1.0 C# REPL. .help for commands, Ctrl-E paste mode, Ctrl-A machine mode.
+MicroCS 2.1.1 C# REPL. .help for commands, Ctrl-E paste mode, Ctrl-A machine mode.
 > var led = new Pin("LED", GPIO.Output);
 > led.Toggle();
 > led.Value
@@ -529,7 +529,7 @@ integrations:
 | **Zephyr** | `west init -m …/MicroCS --mf ports/zephyr/west.yml`, or add as a module + `CONFIG_MICROCS=y` | devicetree aliases select the devices |
 | **Apache NuttX** | `ln -s …/MicroCS/ports/nuttx apps/interpreters/microcs`, then enable *MicroCS* in menuconfig | NSH command `mcs`; optional real threads on pthreads |
 | **PlatformIO** | `lib_deps = https://github.com/amir1387aht/MicroCS` | `library.json` picks the port from the framework |
-| **Arduino IDE** | `python3 tools/make_arduino.py` → install `dist/arduino/MicroCS-2.1.0.zip` | `#include <MicroCS.h>` |
+| **Arduino IDE** | `python3 tools/make_arduino.py` → install `dist/arduino/MicroCS-2.1.1.zip` | `#include <MicroCS.h>` |
 | Keil / IAR / SEGGER / others | add the `.c` files; nothing else needed | no compiler extensions required |
 
 When MicroCS lives inside your SDK project it uses **your SDK's own headers and drivers**
@@ -747,6 +747,7 @@ Measure speed and footprint before choosing a profile.
 - [x] **1.19** — Studio workbench, command palette and editor intelligence
 - [x] **2.0.0** — web firmware flasher, optional LVGL binding and NuttX port, VM hot-path and float optimizations, compiler lookup improvements, and constrained-target build fixes; see [CHANGELOG.md](CHANGELOG.md)
 - [x] **2.1.0** — LVGL applications on their own task, PDM microphones (`Microphone`, HAL v7), nRF54LM20 DK and Seeed XIAO nRF54LM20A support on Zephyr 4.5, ESP-IDF 6 / Arduino-ESP32 4.0 support; see [CHANGELOG.md](CHANGELOG.md)
+- [x] **2.1.1** — Seeed XIAO nRF54LM20A fixes: IMU and microphone power-up, both IMU parts, external flash at `/ext`, up to 400 KB C# heap; see [CHANGELOG.md](CHANGELOG.md)
 - [ ] Verify the web flasher and NuttX peripherals on physical hardware
 
 **Planned / in progress** (no release dates assigned):

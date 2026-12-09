@@ -5,23 +5,34 @@
  *   Console       UART20 = the on-board USB debugger's serial port (P1.11 TX, P1.10 RX), 115200
  *   UART.Open(1)  UART21 = XIAO D6 (P1.08 TX) / D7 (P1.09 RX)
  *   I2C.Open(0)   I2C22  = XIAO D4 (P1.03 SDA) / D5 (P1.07 SCL), 400 kHz
- *   I2C.Open(1)   I2C30  = the on-board LSM6DS3TR-C IMU at 0x6A (P0.08 SDA / P0.07 SCL)
+ *   I2C.Open(1)   I2C30  = the on-board IMU at 0x6A (P0.08 SDA / P0.07 SCL)
  *   SPI bus 0     SPI23  = XIAO D8 (P1.04 SCK) / D9 (P1.05 MISO) / D10 (P1.06 MOSI)
  *   ADC.Read(0..7) AIN0..AIN7 (the board's channels, 12 bit with 8x oversampling, 0..3.6 V)
  *   PWM.Set(0..2) PWM20 = the RGB LED (blue P1.23, red P1.22, green P1.24; active low)
  *   Microphone 0  PDM20 = the on-board MSM261 PDM microphone (CLK P1.13, DIN P1.14), powered
- *                 from the nPM1300 LDO1 (board files: boot-on, 3.3 V)
+ *                 from the nPM1300 LDO1 (dmic_vdd / imu_vdd, 3.3 V)
  *   Charger       the on-board nPM1300 PMIC's charger: C# `Charger` (CONFIG_MICROCS_NPM1300_CHARGER=y,
  *                 Drivers.Has("charger"))
- *   Imu           the on-board LSM6DS3TR-C: C# `Imu` (CONFIG_MICROCS_IMU=y, Drivers.Has("imu"); the
- *                 `imu0` alias comes from Zephyr's own board file)
+ *   Imu           the on-board LSM6DS3TR-C - or, on the late V1 batch, an LSM6DSV16X at the same
+ *                 address: C# `Imu` (CONFIG_MICROCS_IMU=y, Drivers.Has("imu"), Imu.Name); also
+ *                 powered from LDO1
  *   Pin names     "LED0" blue, "LED1" red, "LED2" green (active low), "SW0" = the user button P0.09
- *   Files         LittleFS on 996 KB of RRAM at 0x100000, BLE bonds in 16 KB at 0x1F9000
- *   Firmware      mcs_code_partition, 1024 KB from 0x0 (CONFIG_USE_DT_CODE_PARTITION=y)
+ *   RRAM (2036 KB) Firmware  mcs_code_partition, 1024 KB from 0x0 (CONFIG_USE_DT_CODE_PARTITION=y)
+ *                 Files "/"  LittleFS, the remaining 996 KB from 0x100000
+ *                 Settings   BLE identity and bonds, 16 KB at 0x1F9000
+ *   Files "/ext"  LittleFS on the 8 MB PY25Q64 SPI-NOR flash (SPI00: SCK P2.01, MOSI P2.02,
+ *                 MISO P2.04, CS P2.05), mounted next to "/" (V2 boards: the 16 MB PY25Q128,
+ *                 xiao_nrf54lm20a-v2.overlay)
  * The PWM LED channels and the "LED" GPIO names drive the same pins - use one or the other.
- * The board's 64 Mbit PY25Q64 SPI flash (SPI00) stays off here: add
- * xiao_nrf54lm20a-extflash.overlay + .conf to put the files on it instead (8 MB, V1 boards). */
+ *
+ * Power-up of the IMU and microphone (Seeed's own samples do the same): both sit on the nPM1300
+ * LDO1, which sits behind the bit-banged PMIC I2C. Enabling it from the regulator driver at boot
+ * (regulator-boot-on) races that bus and the sensor's own init (SENSOR_INIT_PRIORITY 90 runs
+ * before the nPM1300 regulators at 91/92), so the IMU probe could fail ("no Imu driver") or the
+ * rail could be off (all-zero microphone). Here LDO1 is not switched at boot; MicroCS enables it
+ * (aliases mcs-imu-power / mcs-mic-power), waits, then initializes the deferred IMU nodes. */
 #include <zephyr/dt-bindings/pwm/pwm.h>
+#include <zephyr/dt-bindings/gpio/gpio.h>
 
 / {
 	chosen {
@@ -35,6 +46,11 @@
 		mcs-i2c1 = &i2c30;
 		mcs-spi0 = &spi23;
 		mcs-mic0 = &pdm20;
+		/* the second IMU part of the late V1 batch (tried when imu0 does not answer) */
+		mcs-imu1 = &lsm6dsv16x;
+		/* switchable supplies MicroCS turns on before the IMU probe / first capture */
+		mcs-imu-power = &imu_vdd;
+		mcs-mic-power = &dmic_vdd;
 	};
 
 	zephyr,user {
@@ -79,4 +95,50 @@
 
 &wdt31 {
 	status = "okay";
+};
+
+/* ---------------------------------------------------------------- IMU and microphone supply */
+/* LDO1: no switching from the regulator driver at boot - MicroCS enables it (see above) */
+&dmic_vdd {
+	/delete-property/ regulator-boot-on;
+};
+
+/* probed by MicroCS after LDO1 is on (device_init), not at boot */
+&lsm6ds3tr_c {
+	zephyr,deferred-init;
+};
+
+&i2c30 {
+	/* Late V1 boards carry an LSM6DSV16X instead (same address 0x6A, same INT1 pad P0.06;
+	 * Seeed's board files describe it the same way). Only one chip is fitted, so the probe of
+	 * the other fails its WHO_AM_I check and MicroCS keeps the one that answered. Both nodes
+	 * being enabled at 0x6a makes dtc print a unique_unit_address_if_enabled warning; it is
+	 * expected. */
+	lsm6dsv16x: lsm6dsv16x@6a {
+		compatible = "st,lsm6dsv16x";
+		reg = <0x6a>;
+		int1-gpios = <&gpio0 6 GPIO_ACTIVE_HIGH>;
+		zephyr,deferred-init;
+		status = "okay";
+	};
+};
+
+/* ---------------------------------------------------------------- external flash: "/ext" */
+&spi00 {
+	status = "okay";
+};
+
+&py25q64 {
+	status = "okay";
+
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		ext_storage_partition: partition@0 {
+			label = "ext-storage";
+			reg = <0x0 0x800000>;
+		};
+	};
 };

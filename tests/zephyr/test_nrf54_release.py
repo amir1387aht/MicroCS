@@ -35,9 +35,12 @@ def strip(text):
 
 
 def partitions(text):
-    """{label: (start, size)} of the partitions defined in a devicetree fragment."""
+    """{label: (start, size)} of the RRAM partitions defined in a devicetree fragment
+    (ext_* partitions live on the external SPI flash: ext_partitions())."""
     parts = {}
     for m in re.finditer(r"(\w+):\s*partition@([0-9a-fA-F]+)\s*\{(.*?)\};", strip(text), re.S):
+        if m.group(1).startswith("ext_"):
+            continue
         reg = re.search(r"reg\s*=\s*<\s*(0x[0-9a-fA-F]+|\d+)\s+DT_SIZE_K\((\d+)\)\s*>", m.group(3))
         if not reg or int(reg.group(1), 0) != int(m.group(2), 16):
             fail(f"partition {m.group(1)}: reg / unit address not understood")

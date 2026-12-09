@@ -760,6 +760,9 @@ static int z_i2s_read(void* ctx, int bus, uint8_t* buf, size_t n, uint32_t timeo
  * MCS_ZEPHYR_MIC_CLK_MIN / _MAX suits common PDM microphones (1.0 .. 3.2 MHz). */
 #if defined(CONFIG_AUDIO_DMIC)
 #include <zephyr/audio/dmic.h>
+#if defined(CONFIG_REGULATOR)
+#include <zephyr/drivers/regulator.h>
+#endif
 #define MIC0_NODE COND_CODE_1(DT_NODE_EXISTS(DT_ALIAS(mcs_mic0)), (DT_ALIAS(mcs_mic0)), \
     (COND_CODE_1(DT_NODE_EXISTS(DT_ALIAS(dmic0)), (DT_ALIAS(dmic0)), \
     (COND_CODE_1(DT_NODE_EXISTS(DT_ALIAS(dmic20)), (DT_ALIAS(dmic20)), \
@@ -824,9 +827,26 @@ static int z_mic_close(void* ctx, int m) {
     g_mics[m].on = false;
     return 0;
 }
+#ifndef MCS_ZEPHYR_MIC_POWER_MS
+#define MCS_ZEPHYR_MIC_POWER_MS 100           /* supply ramp + PDM microphone start-up */
+#endif
+/* A microphone on a switchable rail (alias mcs-mic-power, a regulator - the XIAO nRF54LM20A's
+ * nPM1300 LDO1, which its board files turn on during driver init only when nothing goes wrong):
+ * switched on before the first capture and left on (reference counted, shared with the IMU). */
+static void mic_power_on(void) {
+#if defined(CONFIG_REGULATOR) && DT_NODE_HAS_STATUS_OKAY(DT_ALIAS(mcs_mic_power))
+    static bool on;
+    const struct device* rail = DEVICE_DT_GET(DT_ALIAS(mcs_mic_power));
+    if (!on && device_is_ready(rail) && regulator_enable(rail) == 0) {
+        on = true;
+        k_msleep(MCS_ZEPHYR_MIC_POWER_MS);
+    }
+#endif
+}
 static int z_mic_open(void* ctx, int m, const mcs_mic_cfg_t* c) {
     const struct device* d = mic_of(m);
     if (!d) return MCS_HAL_ENOTSUP;
+    mic_power_on();
     for (int i = 0; i < (int)ARRAY_SIZE(g_mic); i++)      /* one slab: one microphone at a time */
         if (g_mics[i].on && i != m) return MCS_HAL_EBUSY;
     if (g_mics[m].on) z_mic_close(ctx, m);
@@ -1195,6 +1215,35 @@ int mcs_zephyr_fs_mount(mcs_zephyr_fs_t* fs) {
 #else
     (void)fs;
     return MCS_VFS_ENOENT;          /* no `storage` partition or CONFIG_FILE_SYSTEM_LITTLEFS=n */
+#endif
+}
+
+#if defined(CONFIG_FILE_SYSTEM_LITTLEFS) && MCS_Z_PARTITION_EXISTS(ext_storage_partition)
+FS_LITTLEFS_DECLARE_DEFAULT_CONFIG(g_lfs_ext_cfg);
+static struct fs_mount_t g_lfs_ext_mnt = {
+    .type = FS_LITTLEFS,
+    .fs_data = &g_lfs_ext_cfg,
+    .storage_dev = (void*)MCS_Z_PARTITION_ID(ext_storage_partition),
+    .mnt_point = MCS_ZEPHYR_FS_MOUNT_EXT,
+};
+#endif
+int mcs_zephyr_fs_mount_ext(mcs_zephyr_fs_t* fs) {
+#if defined(CONFIG_FILE_SYSTEM_LITTLEFS) && MCS_Z_PARTITION_EXISTS(ext_storage_partition)
+    struct fs_statvfs v;
+    if (fs_statvfs(MCS_ZEPHYR_FS_MOUNT_EXT, &v) != 0) {
+        const struct flash_area* fa;
+        /* a chip that did not answer at boot (SPI NOR JEDEC-ID check) has no usable area */
+        if (flash_area_open(MCS_Z_PARTITION_ID(ext_storage_partition), &fa)) return MCS_VFS_ENOENT;
+        bool ok = flash_area_device_is_ready(fa);
+        flash_area_close(fa);
+        if (!ok) return MCS_VFS_ENOENT;
+        int r = fs_mount(&g_lfs_ext_mnt);                  /* formats the chip on first use */
+        if (r && r != -EBUSY) return fs_err(r);
+    }
+    return mcs_zephyr_fs_init(fs, MCS_ZEPHYR_FS_MOUNT_EXT, "littlefs");
+#else
+    (void)fs;
+    return MCS_VFS_ENOENT;          /* no `ext_storage_partition` */
 #endif
 }
 #endif
