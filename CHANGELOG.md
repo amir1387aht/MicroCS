@@ -33,7 +33,8 @@ All notable changes. Versions follow `MCS_VERSION_*` in `include/mcs.h`.
 * **Charger**: `Charger.BatteryPercent` (voltage estimate on a LiPo curve), `Enabled` (charging on / off, clears an
   error), `ChargeCurrent` (32 .. 800 mA), `VBusLimit` (100 .. 1500 mA), `VBusAvailable` (what the USB port
   offers). **`Pmic.Led(n, on)` / `Pmic.LedMode(n, mode)` / `Pmic.GetLedMode(n)`** for the nPM1300's LED drivers.
-  Templates `charger_controls.cs`, `pmic_leds.cs`.
+  Templates `charger_controls.cs`, `pmic_leds.cs`. XIAO nRF54LM20A: the red charge LED (nPM1300 LED1, the only
+  one fitted) now lights while charging (`nordic,led1-mode = "charging"` in the board overlay).
 * **Microphone on Zephyr: a capture thread**, as Seeed's `mic.c` - it takes every PDM block into a ring buffer
   (`MCS_ZEPHYR_MIC_RING`, 16 KB) and returns it to the driver at once, so the stream never stalls whatever the
   script does; power-up as Seeed's (rail on, 100 ms), PDM clock 1.0 .. 3.5 MHz. A stream that delivers no audio

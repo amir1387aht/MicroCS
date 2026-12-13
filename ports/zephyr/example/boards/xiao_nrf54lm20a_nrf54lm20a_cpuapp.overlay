@@ -17,6 +17,7 @@
  *                 address: C# `Imu` (CONFIG_MICROCS_IMU=y, Drivers.Has("imu"), Imu.Name); also
  *                 powered from LDO1
  *   Pin names     "LED0" blue, "LED1" red, "LED2" green (active low), "SW0" = the user button P0.09
+ *   Charge LED    the red LED on the nPM1300's LED1 driver (the only one fitted): lit while charging
  *   RRAM (2036 KB) Firmware  mcs_code_partition, 1024 KB from 0x0 (CONFIG_USE_DT_CODE_PARTITION=y)
  *                 Files "/"  LittleFS, the remaining 996 KB from 0x100000
  *                 Settings   BLE identity and bonds, 16 KB at 0x1F9000
@@ -115,6 +116,13 @@
 	group1 {
 		nordic,invert;
 	};
+};
+
+/* ---------------------------------------------------------------- charge LED */
+/* Only the nPM1300's LED1 has an LED fitted (the red charge LED, per the V1.0 schematic): let
+ * the charger drive it. C# can still change it with Pmic.LedMode(1, ...). */
+&pmic_leds {
+	nordic,led1-mode = "charging";
 };
 
 /* ---------------------------------------------------------------- IMU and microphone supply */
