@@ -2,7 +2,7 @@
 
 All notable changes. Versions follow `MCS_VERSION_*` in `include/mcs.h`.
 
-## 2.2.0 — nRF54L proprietary radio, IMU interrupts and streams, charger controls
+## 2.2.1 — nRF54L proprietary radio, IMU interrupts and streams, charger controls
 
 * **`Radio`** (Zephyr, Nordic SoCs, `CONFIG_MICROCS_RADIO=y` - on in the nRF54LM20 DK and XIAO nRF54LM20A builds):
   the SoC radio in Nordic's own 2.4 GHz modes, 1 / 2 Mbit/s (4 Mbit/s on nRF54L, 250 kbit/s where the chip has
