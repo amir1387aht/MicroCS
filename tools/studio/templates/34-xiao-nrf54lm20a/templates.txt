@@ -77,7 +77,7 @@ the nPM1300.
 [pmic_leds.cs] PMIC LEDs
 requires: none
 min firmware: 2.2.0
-The nPM1300's three LED drivers: Pmic.LedMode (error / charging / host) and Pmic.Led(n, on).
+The nPM1300's LED drivers: Pmic.LedMode (error / charging / host) and Pmic.Led(n, on) - blinks the XIAO's red LED1, then hands it back to the charger.
 
 [radio_ping.cs] 2.4 GHz radio: ESB sender
 requires: Encoding, Format
